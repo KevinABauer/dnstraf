@@ -6,6 +6,12 @@ All notable changes to dnstraf. The format follows
 
 ## [Unreleased]
 
+### Added
+- Packaging in `packaging/`: an Arch `PKGBUILD` for the AUR, an RPM spec for
+  Fedora, EPEL and COPR, and a `debian/` directory for Debian, Ubuntu and PPAs.
+  `packaging/test-build.sh` builds, lints, installs and smoke-tests each one in
+  a container.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

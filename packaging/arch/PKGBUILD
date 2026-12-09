@@ -1,0 +1,25 @@
+# Maintainer: Kevin Bauer <kev8888@gmail.com>
+pkgname=dnstraf
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Live DNS traffic monitor in the style of iptraf-ng'
+arch=('any')
+url='https://github.com/KevinABauer/dnstraf'
+license=('MIT')
+depends=('python')
+source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('d84963fd0148047c050a67783dedcfe6fc6321cf0bf8775cdf0d5be017303314')
+
+check() {
+  cd "$pkgname-$pkgver"
+  python -I tests/dnstraf-test.py
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 dnstraf "$pkgdir/usr/bin/dnstraf"
+  sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3|' "$pkgdir/usr/bin/dnstraf"
+  install -Dm644 docs/dnstraf.8 "$pkgdir/usr/share/man/man8/dnstraf.8"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

@@ -129,6 +129,10 @@ or, from a checkout, with the man page:
 sudo make install            # PREFIX=/usr/local by default; DESTDIR works too
 ```
 
+Packaging for Arch (AUR), Fedora/EPEL (RPM) and Debian/Ubuntu is in
+[packaging/](packaging/README.md), with a script that test-builds all of them in
+containers.
+
 ## Usage
 
 ```sh
