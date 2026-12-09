@@ -45,4 +45,13 @@ can cut and anonymise captures.
 5. `make dist` builds `dist/dnstraf`, `dist/dnstraf-X.Y.Z.tar.gz` and
    `dist/SHA256SUMS`.
 6. `gh release create vX.Y.Z dist/* --title "dnstraf X.Y.Z" --notes-file <(make notes)`.
-   `make notes` prints that version's changelog section.
+   `make notes` prints that version's changelog section. Publish it: the
+   distro packages download the release tarball, which a draft doesn't serve.
+7. Bring `packaging/` up to the new version:
+   - `arch/PKGBUILD`: `pkgver`, `pkgrel=1`, and `sha256sums` matching the
+     tarball line in `dist/SHA256SUMS`, then regenerate `.SRCINFO`;
+   - `rpm/dnstraf.spec`: `Version`, `Release: 1`, and a `%changelog` entry;
+   - `debian/changelog`: a new entry (`dch -v X.Y.Z-1`).
+
+   Then run `packaging/test-build.sh dist/dnstraf-X.Y.Z.tar.gz` and commit.
+   [packaging/README.md](packaging/README.md) has the per-distribution submission steps.
