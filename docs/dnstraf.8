@@ -1,0 +1,163 @@
+.TH DNSTRAF 8 "2026-12-10" "dnstraf 0.2.0" "System Administration"
+.SH NAME
+dnstraf \- live DNS traffic monitor
+.SH SYNOPSIS
+.B dnstraf
+.RB [ \-i
+.IR interface ]
+.RB [ \-P
+.IR port ]
+.RB [ \-f
+.IR text ]
+.RB [ \-z
+.IR spec ]
+.RB [ \-\-page
+.BR monitor | stats ]
+.br
+.B dnstraf
+.BR \-\-dump | \-\-json
+.RB [ \-c
+.IR count ]
+.RB [ \-s
+.IR seconds ]
+.RB [ \-l
+.IR file ]
+.br
+.B dnstraf
+.B \-r
+.I file.pcap
+.RI [ options ]
+.SH DESCRIPTION
+.B dnstraf
+captures DNS traffic (UDP and TCP, IPv4 and IPv6, port 53 by default) and shows
+it on a full-screen display in the style of iptraf-ng: a live list of queries and
+responses, query types by protocol, responses by return code with query rates,
+and the busiest clients and names. A second page shows bandwidth to and from the
+DNS port and the top 5 requested zones.
+.PP
+Live capture uses a Linux packet socket with an in-kernel BPF filter and needs
+root or CAP_NET_RAW. Replaying a classic pcap file
+.RB ( \-r )
+needs neither.
+.SH OPTIONS
+.TP
+.BI \-i " interface" "\fR, \fP\-\-interface " interface
+Capture on one interface. The default is all interfaces, loopback included.
+.TP
+.BI \-P " port" "\fR, \fP\-\-port " port
+DNS port to watch (default 53).
+.TP
+.BI \-r " file" "\fR, \fP\-\-pcap " file
+Read a classic pcap file (as written by tcpdump \-w) instead of capturing.
+.B \-
+reads standard input, with
+.B \-\-dump
+or
+.BR \-\-json .
+.TP
+.BR \-d ", " \-\-dump
+Print one line per packet instead of the display, then the totals.
+.TP
+.BR \-j ", " \-\-json
+Like
+.BR \-\-dump ,
+as JSON lines, followed by a JSON summary.
+.TP
+.BI \-c " n" "\fR, \fP\-\-count " n
+With
+.B \-\-dump
+or
+.BR \-\-json :
+stop after
+.I n
+packets.
+.TP
+.BI \-s " n" "\fR, \fP\-\-seconds " n
+With
+.B \-\-dump
+or
+.BR \-\-json :
+stop after
+.I n
+seconds.
+.TP
+.BI \-l " file" "\fR, \fP\-\-log " file
+Also append every packet to
+.IR file ,
+tab-separated.
+.TP
+.BI \-f " text" "\fR, \fP\-\-filter " text
+Start with the live list filtered, as with the / key.
+.TP
+.BI \-z " spec" "\fR, \fP\-\-zones " spec
+Which zones are served here, for the top-zones table.
+.B auto
+(the default) asks
+.B pdnsutil list\-all\-zones
+or
+.BR "named\-checkconf \-l" ,
+and the live display asks again every 5 minutes.
+.B none
+turns it off.
+.BI @ file
+reads one zone per line. Anything else is a comma-separated list.
+.TP
+.BR \-\-page " " monitor | stats
+Start on this page.
+.TP
+.BI \-\-interval " seconds"
+Screen refresh interval (default 0.5).
+.TP
+.B \-\-version
+Print the version and exit.
+.SH KEYS
+.TP
+.BR q ", " x
+Quit. The totals are printed to the terminal.
+.TP
+.B s
+Switch between the monitor and the statistics page.
+.TP
+.B t
+Lower half of the monitor: query types and responses, or top clients and names.
+.TP
+.BR p ", " space
+Pause or resume the live list. The counters keep running.
+.TP
+.RB "Up, Down, PgUp, PgDn"
+Scroll back through the last 5,000 packets (pauses the list).
+.TP
+.RB "End, Esc"
+Back to live.
+.TP
+.B /
+Filter the live list by part of a name, client address, type, protocol or rcode.
+An empty filter clears it.
+.TP
+.B r
+Reset every counter.
+.SH STATISTICS PAGE
+.B Bandwidth
+counts every UDP or TCP packet to or from the DNS port by its IP length, bare TCP
+acknowledgements included. "In" is traffic towards the port (what clients send a
+server), "out" is traffic from it. Rates cover the last 1, 10 and 60 complete
+seconds; the peak is the best complete second.
+.PP
+.B Top 5 requested zones
+maps each query name to the longest served zone that contains it. Other names
+are grouped by their last two labels (three under in\-addr.arpa and ip6.arpa) and
+marked with
+.BR * .
+.SH EXIT STATUS
+0 on success; 1 with a message on standard error for usage and capture errors.
+.SH EXAMPLES
+.nf
+sudo dnstraf \-i eth0
+sudo dnstraf \-\-page stats
+sudo dnstraf \-\-json \-s 60 > dns.json
+tcpdump \-w dns.pcap port 53; dnstraf \-r dns.pcap \-\-zones example.com
+.fi
+.SH SEE ALSO
+.BR iptraf\-ng (8),
+.BR tcpdump (8),
+.BR dig (1)

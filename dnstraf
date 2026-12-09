@@ -1,0 +1,1292 @@
+#!/usr/bin/env python3
+"""dnstraf - live DNS traffic monitor in the style of iptraf-ng.
+
+Captures DNS (UDP and TCP, IPv4 and IPv6, port 53 by default) with a raw packet
+socket and an in-kernel BPF filter, and shows on a blue full-screen display:
+
+  * a live list of queries and responses: time, protocol, direction, client,
+    type, name, response code, size and flags (aa, tc, rd, do)
+  * query types (A, AAAA, TXT, ...) by protocol: UDP/TCP over IPv4/IPv6
+  * responses by return code, query rates, TCP connections, DNSSEC-OK share
+  * top clients and top names (press t)
+  * a statistics page (press s): total bandwidth in and out of the DNS port,
+    current and peak rates, and the top 5 requested zones
+
+Keys: q quit, p or space pause, r reset, t top clients/names, s statistics page,
+/ filter the live list, arrows and PgUp/PgDn scroll (scrolling pauses), End back
+to live.
+
+Needs root (or CAP_NET_RAW) on Linux. Python standard library only.
+
+Other modes:
+  --dump          one text line per packet instead of the display; --json for JSON
+  --pcap FILE     read a classic pcap file (tcpdump -w) instead of capturing
+  --log FILE      also append every packet to FILE as tab-separated values
+"""
+
+import argparse
+import collections
+import ctypes
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+VERSION = "0.2.0"
+RELEASED = "2026-12-10"
+
+QTYPES = {
+    1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 13: "HINFO", 15: "MX", 16: "TXT",
+    17: "RP", 28: "AAAA", 29: "LOC", 33: "SRV", 35: "NAPTR", 39: "DNAME", 41: "OPT",
+    43: "DS", 44: "SSHFP", 46: "RRSIG", 47: "NSEC", 48: "DNSKEY", 50: "NSEC3",
+    51: "NSEC3PARAM", 52: "TLSA", 59: "CDS", 60: "CDNSKEY", 61: "OPENPGPKEY",
+    62: "CSYNC", 63: "ZONEMD", 64: "SVCB", 65: "HTTPS", 99: "SPF", 249: "TKEY",
+    250: "TSIG", 251: "IXFR", 252: "AXFR", 255: "ANY", 256: "URI", 257: "CAA",
+}
+RCODES = {
+    0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED",
+    6: "YXDOMAIN", 7: "YXRRSET", 8: "NXRRSET", 9: "NOTAUTH", 10: "NOTZONE", 16: "BADVERS",
+}
+OPCODES = {0: "QUERY", 1: "IQUERY", 2: "STATUS", 4: "NOTIFY", 5: "UPDATE", 6: "DSO"}
+PROTOS = ("UDP4", "UDP6", "TCP4", "TCP6")
+PINNED = ("A", "AAAA", "TXT")          # always shown first in the type table
+
+ETH_P_ALL = 0x0003
+SO_ATTACH_FILTER = 26
+PACKET_OUTGOING = 4
+
+Event = collections.namedtuple(
+    "Event", "ts proto src sport dst dport qr opcode qtype qname rcode size flags")
+
+
+def type_name(t):
+    return QTYPES.get(t, "TYPE%d" % t) if t is not None else "-"
+
+
+def rcode_name(r):
+    return RCODES.get(r, "RCODE%d" % r)
+
+
+def label(ev):
+    """What the type column shows: the query type, or the opcode for NOTIFY/UPDATE."""
+    return type_name(ev.qtype) if ev.opcode == 0 else OPCODES.get(ev.opcode, "OP%d" % ev.opcode)
+
+
+def client_of(ev):
+    """The client end: the sender of a query, the receiver of a response."""
+    return (ev.dst, ev.dport) if ev.qr else (ev.src, ev.sport)
+
+
+def fmt_count(n):
+    return str(n) if n < 1000000 else "%.1fM" % (n / 1e6)
+
+
+def fmt_dur(s):
+    s = int(s)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    return "%dh%02dm" % (h, m) if h else "%dm%02ds" % (m, s)
+
+
+def fmt_bytes(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return ("%d %s" if unit == "B" else "%.1f %s") % (n, unit)
+        n /= 1024.0
+
+
+def fmt_bps(bits):
+    for unit in ("bit/s", "kbit/s", "Mbit/s"):
+        if bits < 1000 or unit == "Mbit/s":
+            return ("%d %s" if unit == "bit/s" else "%.1f %s") % (bits, unit)
+        bits /= 1000.0
+
+
+# ------------------------------------------------------------------ zones
+
+class ZoneMap:
+    """Which zone a query name belongs to. Given the zones this server serves,
+    that's the longest one containing the name. For any other name it's a
+    guess, marked as not served here: the last two labels (three under
+    in-addr.arpa and ip6.arpa)."""
+
+    def __init__(self, zones=()):
+        self.zones = {z.strip().strip(".").lower() for z in zones if z.strip().strip(".")}
+        self.cache = {}
+
+    def zone_of(self, qname):
+        hit = self.cache.get(qname)
+        if hit is not None:
+            return hit
+        labels = [] if qname in ("", ".") else qname.split(".")
+        found = None
+        for i in range(len(labels)):
+            cand = ".".join(labels[i:])
+            if cand in self.zones:
+                found = (cand, True)
+                break
+        if found is None:
+            keep = 3 if qname.endswith((".in-addr.arpa", ".ip6.arpa")) else 2
+            found = (".".join(labels[-keep:]) if labels else ".", False)
+        if len(self.cache) > 100000:
+            self.cache.clear()
+        self.cache[qname] = found
+        return found
+
+    def update(self, zones):
+        new = {z.strip().strip(".").lower() for z in zones if z.strip().strip(".")}
+        if new and new != self.zones:
+            self.zones, self.cache = new, {}
+
+
+def load_zones(spec):
+    """Served zones for --zones: 'auto' asks the local server (PowerDNS
+    pdnsutil, BIND named-checkconf), 'none' turns it off, '@FILE' reads one
+    zone per line, anything else is a comma-separated list."""
+    spec = (spec or "auto").strip()
+    if spec == "none":
+        return []
+    if spec.startswith("@"):
+        with open(spec[1:], encoding="utf-8") as f:
+            return [l.split()[0] for l in f if l.strip() and not l.lstrip().startswith("#")]
+    if spec != "auto":
+        return [z for z in spec.split(",") if z.strip()]
+    for cmd, pick in ((["pdnsutil", "list-all-zones"], lambda f: f[0] if len(f) == 1 else None),
+                      (["named-checkconf", "-l"], lambda f: f[0] if len(f) >= 3 and f[1] == "IN" else None)):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        zones = [pick(l.split()) for l in out.splitlines() if l.strip()]
+        zones = [z for z in zones if z and all(c.isalnum() or c in "-_." for c in z)]
+        if zones:
+            return zones
+    return []
+
+
+def wire_info(pkt, port):
+    """(protocol, direction, IP length) for a UDP or TCP packet to or from PORT,
+    else None. Direction "in" is towards PORT (what clients send the server),
+    "out" is from PORT. Every such packet counts, including bare TCP ACKs."""
+    if len(pkt) < 20:
+        return None
+    ver = pkt[0] >> 4
+    if ver == 4:
+        ihl = (pkt[0] & 0x0F) * 4
+        if ihl < 20 or struct.unpack("!H", pkt[6:8])[0] & 0x1FFF:
+            return None
+        size = struct.unpack("!H", pkt[2:4])[0] or len(pkt)   # 0 with segmentation offload
+        proto, off, fam = pkt[9], ihl, "4"
+    elif ver == 6:
+        if len(pkt) < 40:
+            return None
+        size = 40 + struct.unpack("!H", pkt[4:6])[0]
+        proto, off, fam = pkt[6], 40, "6"
+        while proto in (0, 43, 60):
+            if off + 2 > len(pkt):
+                return None
+            proto, off = pkt[off], off + (pkt[off + 1] + 1) * 8
+    else:
+        return None
+    if proto not in (6, 17) or off + 4 > len(pkt):
+        return None
+    sport, dport = struct.unpack("!HH", pkt[off:off + 4])
+    kind = ("UDP" if proto == 17 else "TCP") + fam
+    if dport == port:
+        return kind, "in", size
+    if sport == port:
+        return kind, "out", size
+    return None
+
+
+# ------------------------------------------------------------------ BPF
+
+def bpf_program(port=53):
+    """Classic BPF for a SOCK_DGRAM packet socket (data starts at the IP header):
+    accept UDP or TCP over IPv4/IPv6 with either port equal to PORT. Non-first
+    IPv4 fragments and IPv6 extension headers are dropped."""
+    return [
+        ("ldb", 0), ("rsh", 4),
+        ("jeq", 4, "v4", None),
+        ("jeq", 6, None, "drop"),
+        ("ldb", 6),                                  # IPv6 next header
+        ("jeq", 17, "v6ports", None),
+        ("jeq", 6, None, "drop"),
+        "v6ports:", ("ldh", 40), ("jeq", port, "accept", None),
+        ("ldh", 42), ("jeq", port, "accept", "drop"),
+        "v4:", ("ldb", 9),                           # IPv4 protocol
+        ("jeq", 17, "v4ports", None),
+        ("jeq", 6, None, "drop"),
+        "v4ports:", ("ldh", 6), ("jset", 0x1FFF, "drop", None),   # a later fragment
+        ("ldxmsh", 0),                               # X = IPv4 header length
+        ("ldhx", 0), ("jeq", port, "accept", None),
+        ("ldhx", 2), ("jeq", port, "accept", "drop"),
+        "accept:", ("ret", 0x40000),
+        "drop:", ("ret", 0),
+    ]
+
+
+BPF_OPS = {"ldb": 0x30, "ldh": 0x28, "ldhx": 0x48, "ldxmsh": 0xB1, "rsh": 0x74,
+           "jeq": 0x15, "jset": 0x45, "ret": 0x06}
+
+
+def bpf_assemble(prog):
+    """[(code, jt, jf, k)] with label jumps turned into relative offsets."""
+    labels, insns = {}, []
+    for item in prog:
+        if isinstance(item, str):
+            labels[item.rstrip(":")] = len(insns)
+        else:
+            insns.append(item)
+    out = []
+    for i, ins in enumerate(insns):
+        op, k = ins[0], ins[1]
+        jt = jf = 0
+        if op in ("jeq", "jset"):
+            jt = labels[ins[2]] - i - 1 if ins[2] else 0
+            jf = labels[ins[3]] - i - 1 if ins[3] else 0
+            assert 0 <= jt < 256 and 0 <= jf < 256, "BPF jump out of range"
+        out.append((BPF_OPS[op], jt, jf, k))
+    return out
+
+
+def attach_filter(sock, port):
+    insns = bpf_assemble(bpf_program(port))
+    blob = b"".join(struct.pack("HBBI", *i) for i in insns)
+    buf = ctypes.create_string_buffer(blob, len(blob))
+    fprog = struct.pack("HL", len(insns), ctypes.addressof(buf))
+    sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, fprog)
+
+
+# ------------------------------------------------------------------ parsing
+
+def _clean(raw):
+    return "".join(chr(b) if 33 <= b < 127 else "?" for b in raw).lower()
+
+
+def read_name(msg, off):
+    """(name, offset just past the name where it started)."""
+    labels, end, jumps = [], None, 0
+    while True:
+        if off >= len(msg):
+            raise ValueError("name runs past the message")
+        n = msg[off]
+        if n == 0:
+            off += 1
+            break
+        if n & 0xC0 == 0xC0:
+            if off + 1 >= len(msg):
+                raise ValueError("cut compression pointer")
+            if end is None:
+                end = off + 2
+            jumps += 1
+            off = ((n & 0x3F) << 8) | msg[off + 1]
+            if jumps > 32 or off >= len(msg):
+                raise ValueError("bad compression pointer")
+            continue
+        if n & 0xC0:
+            raise ValueError("unknown label type")
+        label_ = msg[off + 1:off + 1 + n]
+        if len(label_) < n:
+            raise ValueError("cut label")
+        labels.append(_clean(label_))
+        off += 1 + n
+    return (".".join(labels) or "."), (end if end is not None else off)
+
+
+def parse_dns(msg):
+    """dict with qr, opcode, qtype, qname, rcode (EDNS-extended) and flags."""
+    if len(msg) < 12:
+        raise ValueError("short header")
+    _id, flags, qd, an, ns, ar = struct.unpack("!HHHHHH", msg[:12])
+    if qd > 1:
+        raise ValueError("more than one question")
+    opcode = (flags >> 11) & 0xF
+    if opcode not in OPCODES:
+        raise ValueError("unknown opcode")
+    rcode = flags & 0xF
+    fl = [name for bit, name in ((0x0400, "aa"), (0x0200, "tc"), (0x0100, "rd")) if flags & bit]
+    qname, qtype, off = "", None, 12
+    if qd:
+        qname, off = read_name(msg, off)
+        if off + 4 > len(msg):
+            raise ValueError("short question")
+        qtype = struct.unpack("!H", msg[off:off + 2])[0]
+        off += 4
+    try:   # walk to the OPT record for the DO bit and the extended rcode
+        for i in range(an + ns + ar):
+            _n, off2 = read_name(msg, off)
+            rtype, _rclass, ttl, rdlen = struct.unpack("!HHIH", msg[off2:off2 + 10])
+            if rtype == 41 and i >= an + ns:
+                rcode |= (ttl >> 24) << 4
+                if ttl & 0x8000:
+                    fl.append("do")
+            off = off2 + 10 + rdlen
+    except (ValueError, struct.error):
+        pass   # a cut-off message still tells us the question
+    return {"qr": bool(flags & 0x8000), "opcode": opcode, "qtype": qtype,
+            "qname": qname, "rcode": rcode, "flags": tuple(fl)}
+
+
+def parse_ip(pkt, ts, port=53):
+    """An IP packet -> Event, ("syn", proto) for a new TCP connection,
+    ("bad", proto) for DNS-port traffic that doesn't decode, or None."""
+    if len(pkt) < 20:
+        return None
+    ver = pkt[0] >> 4
+    if ver == 4:
+        ihl = (pkt[0] & 0x0F) * 4
+        total = struct.unpack("!H", pkt[2:4])[0]
+        if ihl < 20 or struct.unpack("!H", pkt[6:8])[0] & 0x1FFF:
+            return None
+        proto, fam = pkt[9], "4"
+        src = socket.inet_ntop(socket.AF_INET, pkt[12:16])
+        dst = socket.inet_ntop(socket.AF_INET, pkt[16:20])
+        l4 = pkt[ihl:total] if ihl <= total <= len(pkt) else pkt[ihl:]
+    elif ver == 6:
+        if len(pkt) < 40:
+            return None
+        plen = struct.unpack("!H", pkt[4:6])[0]
+        proto, fam, off = pkt[6], "6", 40
+        src = socket.inet_ntop(socket.AF_INET6, pkt[8:24])
+        dst = socket.inet_ntop(socket.AF_INET6, pkt[24:40])
+        while proto in (0, 43, 60):   # hop-by-hop, routing, destination options
+            if off + 2 > len(pkt):
+                return None
+            proto, off = pkt[off], off + (pkt[off + 1] + 1) * 8
+        end = 40 + plen
+        l4 = pkt[off:end] if plen and end <= len(pkt) else pkt[off:]
+    else:
+        return None
+    if proto == 17:
+        if len(l4) < 8:
+            return None
+        sport, dport, ulen = struct.unpack("!HHH", l4[:6])
+        if port not in (sport, dport):
+            return None
+        kind = "UDP" + fam
+        msg = l4[8:ulen] if 8 <= ulen <= len(l4) else l4[8:]
+    elif proto == 6:
+        if len(l4) < 20:
+            return None
+        sport, dport = struct.unpack("!HH", l4[:4])
+        if port not in (sport, dport):
+            return None
+        kind = "TCP" + fam
+        payload = l4[(l4[12] >> 4) * 4:]
+        if not payload:
+            syn_only = l4[13] & 0x12 == 0x02
+            return ("syn", kind) if syn_only and dport == port else None
+        mlen = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 0
+        if mlen < 12 or len(payload) < 14:
+            return ("bad", kind)
+        msg = payload[2:2 + mlen]
+    else:
+        return None
+    try:
+        d = parse_dns(msg)
+    except (ValueError, struct.error):
+        return ("bad", kind)
+    return Event(ts, kind, src, sport, dst, dport, d["qr"], d["opcode"], d["qtype"],
+                 d["qname"], d["rcode"], len(msg), d["flags"])
+
+
+# ------------------------------------------------------------------ sources
+
+LINKTYPES = {0: "BSD loopback", 1: "Ethernet", 12: "raw IP", 14: "raw IP", 101: "raw IP",
+             113: "Linux cooked", 228: "IPv4", 229: "IPv6", 276: "Linux cooked v2"}
+
+
+def strip_link(linktype, d):
+    """The IP packet inside a captured frame, or None."""
+    if linktype == 1:
+        off = 12
+        while off + 2 <= len(d) and d[off:off + 2] in (b"\x81\x00", b"\x88\xa8"):
+            off += 4                                   # VLAN tags
+        return d[off + 2:] if d[off:off + 2] in (b"\x08\x00", b"\x86\xdd") else None
+    if linktype == 113:
+        return d[16:] if d[14:16] in (b"\x08\x00", b"\x86\xdd") else None
+    if linktype == 276:
+        return d[20:] if d[0:2] in (b"\x08\x00", b"\x86\xdd") else None
+    if linktype == 0:
+        return d[4:]
+    return d
+
+
+class PcapSource:
+    def __init__(self, path):
+        self.f = sys.stdin.buffer if path == "-" else open(path, "rb")
+        hdr = self.f.read(24)
+        magic = hdr[:4]
+        if magic == b"\x0a\x0d\x0d\x0a":
+            raise SystemExit("dnstraf: %s is pcapng; write classic pcap (tcpdump -w does) "
+                             "or convert it: editcap -F pcap in.pcapng out.pcap" % path)
+        if len(hdr) < 24 or magic not in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1",
+                                          b"\xa1\xb2\xc3\xd4", b"\xa1\xb2\x3c\x4d"):
+            raise SystemExit("dnstraf: %s is not a pcap file" % path)
+        self.endian = "<" if magic[0] in (0xD4, 0x4D) else ">"
+        self.nano = magic in (b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d")
+        self.linktype = struct.unpack(self.endian + "I", hdr[20:24])[0] & 0x0FFFFFFF
+        if self.linktype not in LINKTYPES:
+            raise SystemExit("dnstraf: pcap link type %d is not supported" % self.linktype)
+
+    def packets(self):
+        while True:
+            rh = self.f.read(16)
+            if len(rh) < 16:
+                return
+            sec, frac, incl, _orig = struct.unpack(self.endian + "IIII", rh)
+            data = self.f.read(incl)
+            if len(data) < incl:
+                return
+            ip = strip_link(self.linktype, data)
+            if ip:
+                yield sec + frac / (1e9 if self.nano else 1e6), ip
+
+
+class LiveSource:
+    def __init__(self, iface, port):
+        if not hasattr(socket, "AF_PACKET"):
+            raise SystemExit("dnstraf: live capture needs Linux; use --pcap elsewhere")
+        try:
+            s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(ETH_P_ALL))
+        except PermissionError:
+            raise SystemExit("dnstraf: capturing needs root (or CAP_NET_RAW)")
+        try:
+            attach_filter(s, port)
+            self.filtered = True
+        except OSError:
+            self.filtered = False          # parse_ip filters in user space instead
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+        except OSError:
+            pass
+        if iface:
+            try:
+                s.bind((iface, socket.htons(ETH_P_ALL)))
+            except OSError as e:
+                raise SystemExit("dnstraf: interface %s: %s" % (iface, e.strerror))
+        s.setblocking(False)
+        self.sock = s
+
+    def fileno(self):
+        return self.sock.fileno()
+
+    def read(self, limit=20000):
+        out = []
+        for _ in range(limit):
+            try:
+                data, addr = self.sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                break
+            if addr[2] == PACKET_OUTGOING and addr[0] == "lo":
+                continue                   # loopback shows every packet twice
+            out.append((time.time(), data))
+        return out
+
+
+# ------------------------------------------------------------------ statistics
+
+class Stats:
+    def __init__(self, zonemap=None):
+        self.zonemap = zonemap or ZoneMap()
+        self.reset()
+
+    def reset(self):
+        self.wire = collections.Counter()         # (proto, "in"/"out") -> IP bytes
+        self.packets = collections.Counter()      # (proto, "in"/"out")
+        self.bw = collections.deque(maxlen=120)   # [second, bytes in, bytes out]
+        self.bw_peak = [0, 0, 0]                  # best finished second: in, out, both
+        self.payload = collections.Counter()      # "query"/"response" -> DNS bytes
+        self.largest = 0                          # largest response
+        self.zones = collections.Counter()        # (zone, served) -> queries
+        self.zone_out = collections.Counter()     # (zone, served) -> response bytes
+        self.zone_rc = collections.Counter()      # (zone, served, rcode) for NXDOMAIN/REFUSED
+        self.started = time.time()
+        self.first_ts = self.last_ts = None
+        self.queries = collections.Counter()      # (type, proto), opcode QUERY only
+        self.responses = collections.Counter()    # (rcode, proto)
+        self.opcodes = collections.Counter()      # NOTIFY, UPDATE, ... requests
+        self.tcp_conns = collections.Counter()    # proto
+        self.bytes = collections.Counter()        # proto
+        self.clients = collections.Counter()
+        self.names = collections.Counter()
+        self.undecoded = collections.Counter()    # proto
+        self.total_q = self.total_r = self.do = self.tc = 0
+        self.ring = collections.deque(maxlen=120)  # [second, queries]
+        self._adds = 0
+
+    def add_wire(self, ts, proto, direction, size):
+        """Every UDP/TCP packet to or from the DNS port, with its IP length."""
+        self.wire[(proto, direction)] += size
+        self.packets[(proto, direction)] += 1
+        if self.first_ts is None:
+            self.first_ts = ts
+        self.last_ts = ts if self.last_ts is None else max(self.last_ts, ts)
+        sec, col = int(ts), 1 if direction == "in" else 2
+        if not self.bw or self.bw[-1][0] != sec:
+            if self.bw:
+                self._peak(self.bw[-1])
+            self.bw.append([sec, 0, 0])
+        self.bw[-1][col] += size
+
+    def _peak(self, entry):
+        for i, v in enumerate((entry[1], entry[2], entry[1] + entry[2])):
+            self.bw_peak[i] = max(self.bw_peak[i], v)
+
+    def bandwidth(self, window, now):
+        """(in, out) in bits per second over the last WINDOW complete seconds before NOW."""
+        hi = int(now)
+        sel = [e for e in self.bw if hi - window <= e[0] < hi]
+        return (sum(e[1] for e in sel) * 8.0 / window, sum(e[2] for e in sel) * 8.0 / window)
+
+    def peak(self, now):
+        """Best complete second so far, in bits per second: (in, out, both)."""
+        best = list(self.bw_peak)
+        for e in self.bw:
+            if e[0] < int(now):
+                best = [max(best[0], e[1]), max(best[1], e[2]), max(best[2], e[1] + e[2])]
+        return tuple(b * 8 for b in best)
+
+    def wire_total(self, direction=None, what="bytes"):
+        c = self.wire if what == "bytes" else self.packets
+        return sum(n for (_p, d), n in c.items() if direction in (None, d))
+
+    def top_zones(self, n=5):
+        """[(zone, served, queries, response bytes, nxdomain, refused)], busiest first."""
+        return [(z, s, q, self.zone_out[(z, s)], self.zone_rc[(z, s, 3)], self.zone_rc[(z, s, 5)])
+                for (z, s), q in self.zones.most_common(n)]
+
+    def add(self, ev):
+        if self.first_ts is None:
+            self.first_ts = ev.ts
+        self.last_ts = ev.ts if self.last_ts is None else max(self.last_ts, ev.ts)
+        self.bytes[ev.proto] += ev.size
+        zone = self.zonemap.zone_of(ev.qname) if ev.opcode == 0 else None
+        if ev.qr:
+            self.total_r += 1
+            self.responses[(rcode_name(ev.rcode), ev.proto)] += 1
+            self.payload["response"] += ev.size
+            self.largest = max(self.largest, ev.size)
+            if "tc" in ev.flags:
+                self.tc += 1
+            if zone:
+                self.zone_out[zone] += ev.size
+                if ev.rcode in (3, 5):
+                    self.zone_rc[zone + (ev.rcode,)] += 1
+            return
+        self.total_q += 1
+        self.payload["query"] += ev.size
+        if ev.opcode:
+            self.opcodes[OPCODES.get(ev.opcode, "OP%d" % ev.opcode)] += 1
+            return
+        self.queries[(type_name(ev.qtype), ev.proto)] += 1
+        self.clients[ev.src] += 1
+        self.names[ev.qname] += 1
+        self.zones[zone] += 1
+        if "do" in ev.flags:
+            self.do += 1
+        sec = int(ev.ts)
+        if self.ring and self.ring[-1][0] == sec:
+            self.ring[-1][1] += 1
+        else:
+            self.ring.append([sec, 1])
+        self._adds += 1
+        if self._adds % 5000 == 0:               # keep the top-N counters bounded
+            for c in (self.clients, self.names, self.zones):
+                if len(c) > 50000:
+                    keep = c.most_common(20000)
+                    c.clear()
+                    c.update(dict(keep))
+            if len(self.zone_out) > 50000:       # their side tables follow the busiest zones
+                for c in (self.zone_out, self.zone_rc):
+                    for k in [k for k in c if k[:2] not in self.zones]:
+                        del c[k]
+
+    def other(self, kind, proto):
+        (self.tcp_conns if kind == "syn" else self.undecoded)[proto] += 1
+
+    def rate(self, window, now):
+        """Queries per second over the last WINDOW complete seconds before NOW."""
+        hi = int(now)
+        return sum(n for s, n in self.ring if hi - window <= s < hi) / float(window)
+
+    def type_rows(self, max_rows=None):
+        """[(type, [udp4, udp6, tcp4, tcp6])], A/AAAA/TXT first, the rest by volume."""
+        per = collections.defaultdict(lambda: [0, 0, 0, 0])
+        for (t, p), n in self.queries.items():
+            per[t][PROTOS.index(p)] += n
+        rest = sorted((t for t in per if t not in PINNED), key=lambda t: (-sum(per[t]), t))
+        rows = [(t, list(per[t])) for t in PINNED] + [(t, per[t]) for t in rest]
+        if max_rows is not None and len(rows) > max_rows:
+            keep, extra = rows[:max_rows - 1], rows[max_rows - 1:]
+            rows = keep + [("other(%d)" % len(extra), [sum(r[1][i] for r in extra) for i in range(4)])]
+        return rows
+
+    def proto_totals(self):
+        tot = [0, 0, 0, 0]
+        for (_t, p), n in self.queries.items():
+            tot[PROTOS.index(p)] += n
+        return tot
+
+    def rcode_totals(self):
+        c = collections.Counter()
+        for (r, _p), n in self.responses.items():
+            c[r] += n
+        return c
+
+    def duration(self):
+        if self.first_ts is None:
+            return 0.0
+        return max(self.last_ts - self.first_ts, 0.0)
+
+    def summary(self):
+        q = collections.defaultdict(dict)
+        for (t, p), n in sorted(self.queries.items()):
+            q[t][p] = n
+        r = collections.defaultdict(dict)
+        for (c, p), n in sorted(self.responses.items()):
+            r[c][p] = n
+        return {"queries": q, "responses": r, "total_queries": self.total_q,
+                "total_responses": self.total_r, "opcodes": dict(self.opcodes),
+                "tcp_connections": dict(self.tcp_conns), "undecoded": dict(self.undecoded),
+                "dnssec_ok_queries": self.do, "truncated_responses": self.tc,
+                "bytes": dict(self.bytes), "seconds": round(self.duration(), 3),
+                "top_clients": self.clients.most_common(10), "top_names": self.names.most_common(10),
+                "bandwidth": self.bandwidth_summary(), "zones_known": len(self.zonemap.zones),
+                "top_zones": [{"zone": z, "served": s, "queries": q, "response_bytes": b,
+                               "nxdomain": nx, "refused": rf}
+                              for z, s, q, b, nx, rf in self.top_zones(5)]}
+
+    def bandwidth_summary(self):
+        end = (self.last_ts or 0) + 1
+        peak = self.peak(end)
+        return {"to_port": {"bytes": self.wire_total("in"), "packets": self.wire_total("in", "packets")},
+                "from_port": {"bytes": self.wire_total("out"), "packets": self.wire_total("out", "packets")},
+                "by_proto": {p: {"in_bytes": self.wire[(p, "in")], "out_bytes": self.wire[(p, "out")],
+                                 "in_packets": self.packets[(p, "in")], "out_packets": self.packets[(p, "out")]}
+                             for p in PROTOS if self.packets[(p, "in")] or self.packets[(p, "out")]},
+                "peak_bps": {"in": peak[0], "out": peak[1], "total": peak[2]},
+                "dns_bytes": dict(self.payload), "largest_response": self.largest}
+
+    def summary_text(self):
+        lines = ["dnstraf %s: %d queries and %d responses over %s"
+                 % (VERSION, self.total_q, self.total_r, fmt_dur(self.duration()))]
+        lines.append("%-12s%9s%9s%9s%9s%10s%8s" % (("Type",) + PROTOS + ("Total", "%")))
+        allq = sum(self.proto_totals()) or 1
+        for t, c in self.type_rows():
+            lines.append("%-12s%9d%9d%9d%9d%10d%7.1f%%" % ((t,) + tuple(c) + (sum(c), 100.0 * sum(c) / allq)))
+        tot = self.proto_totals()
+        lines.append("%-12s%9d%9d%9d%9d%10d" % (("All",) + tuple(tot) + (sum(tot),)))
+        rc = self.rcode_totals()
+        if rc:
+            lines.append("Responses: " + ", ".join("%s %d" % kv for kv in rc.most_common()))
+        extra = ["TCP connections %d" % sum(self.tcp_conns.values()),
+                 "DNSSEC OK %d%%" % (100 * self.do // max(sum(tot), 1)),
+                 "truncated %d" % self.tc,
+                 "undecoded %d" % sum(self.undecoded.values())]
+        extra += ["%s %d" % kv for kv in self.opcodes.most_common()]
+        lines.append("Other: " + ", ".join(extra))
+        peak = self.peak((self.last_ts or 0) + 1)
+        lines.append("Bandwidth: in %s (%d packets), out %s (%d packets), total %s, peak %s" % (
+            fmt_bytes(self.wire_total("in")), self.wire_total("in", "packets"),
+            fmt_bytes(self.wire_total("out")), self.wire_total("out", "packets"),
+            fmt_bytes(self.wire_total()), fmt_bps(peak[2])))
+        top = self.top_zones(5)
+        if top:
+            allz = sum(self.zones.values()) or 1
+            lines.append("Top zones: " + ", ".join("%s%s %d (%.1f%%)" % ("" if s else "*", z, q, 100.0 * q / allz)
+                                                   for z, s, q, _b, _nx, _rf in top)
+                         + ("   (* = not served here)" if any(not t[1] for t in top) else ""))
+        return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ engine
+
+class Stop(Exception):
+    pass
+
+
+def _stop(*_):
+    raise Stop()
+
+
+class Engine:
+    def __init__(self, stats, port, log=None, keep=None):
+        self.stats, self.port, self.log, self.keep = stats, port, log, keep
+
+    def feed(self, ts, pkt):
+        w = wire_info(pkt, self.port)
+        if w is not None:
+            self.stats.add_wire(ts, *w)
+        r = parse_ip(pkt, ts, self.port)
+        if r is None:
+            return None
+        if not isinstance(r, Event):
+            self.stats.other(*r)
+            return None
+        self.stats.add(r)
+        if self.keep is not None:
+            self.keep.append(r)
+        if self.log:
+            self.log.write(tsv(r) + "\n")
+        return r
+
+
+def tsv(ev):
+    return "\t".join(str(x) for x in (
+        time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ev.ts)) + ".%03d" % (ev.ts % 1 * 1000),
+        ev.proto, "R" if ev.qr else "Q", ev.src, ev.sport, ev.dst, ev.dport,
+        OPCODES.get(ev.opcode, ev.opcode), type_name(ev.qtype), ev.qname,
+        rcode_name(ev.rcode) if ev.qr else "-", ev.size, ",".join(ev.flags) or "-"))
+
+
+def dump_line(ev):
+    t = time.strftime("%H:%M:%S", time.localtime(ev.ts)) + ".%03d" % (ev.ts % 1 * 1000)
+    return "%s %s %s %s#%d > %s#%d %s %s%s %d%s" % (
+        t, ev.proto, "R" if ev.qr else "Q", ev.src, ev.sport, ev.dst, ev.dport, label(ev),
+        ev.qname, (" " + rcode_name(ev.rcode)) if ev.qr else "", ev.size,
+        (" " + ",".join(ev.flags)) if ev.flags else "")
+
+
+def dump_json(ev):
+    return json.dumps({"ts": round(ev.ts, 6), "proto": ev.proto, "qr": "R" if ev.qr else "Q",
+                       "src": ev.src, "sport": ev.sport, "dst": ev.dst, "dport": ev.dport,
+                       "opcode": OPCODES.get(ev.opcode, ev.opcode), "qtype": type_name(ev.qtype),
+                       "qname": ev.qname, "rcode": rcode_name(ev.rcode) if ev.qr else None,
+                       "size": ev.size, "flags": list(ev.flags)})
+
+
+def run_dump(args, source, engine):
+    out = dump_json if args.json else dump_line
+    count, deadline = 0, (time.time() + args.seconds) if args.seconds else None
+
+    def emit(ev):
+        nonlocal count
+        if ev is not None:
+            print(out(ev), flush=not args.pcap)
+            count += 1
+        return args.count and count >= args.count
+
+    try:
+        if isinstance(source, PcapSource):
+            for ts, pkt in source.packets():
+                if emit(engine.feed(ts, pkt)):
+                    break
+        else:
+            while True:
+                wait = 0.5 if deadline is None else max(0.0, min(0.5, deadline - time.time()))
+                if select.select([source], [], [], wait)[0]:
+                    if any(emit(engine.feed(ts, pkt)) for ts, pkt in source.read()):
+                        break
+                if deadline is not None and time.time() >= deadline:
+                    break
+    except (KeyboardInterrupt, Stop):
+        pass
+    if args.json:
+        print(json.dumps({"summary": engine.stats.summary()}))
+    else:
+        print(engine.stats.summary_text())
+
+
+# ------------------------------------------------------------------ display
+
+class Display:
+    MIN_H, MIN_W = 20, 72
+
+    def __init__(self, scr, stats, args, where):
+        import curses
+        self.c, self.scr, self.stats, self.args, self.where = curses, scr, stats, args, where
+        self.events = collections.deque(maxlen=5000)
+        self.frozen = None          # the live list while paused
+        self.scroll = 0
+        self.filter = (args.filter or "").strip().lower()
+        self.view = "types"
+        self.page = getattr(args, "page", None) or "monitor"
+        self.static = bool(args.pcap)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        scr.nodelay(True)
+        scr.keypad(True)
+        a = {}
+        if curses.has_colors():
+            curses.start_color()
+            for i, (fg, bg) in enumerate([
+                    (curses.COLOR_WHITE, curses.COLOR_BLUE),     # body
+                    (curses.COLOR_YELLOW, curses.COLOR_BLUE),    # titles
+                    (curses.COLOR_BLACK, curses.COLOR_CYAN),     # status bar
+                    (curses.COLOR_CYAN, curses.COLOR_BLUE),      # responses
+                    (curses.COLOR_GREEN, curses.COLOR_BLUE),     # NOERROR
+                    (curses.COLOR_RED, curses.COLOR_BLUE),       # errors
+                    (curses.COLOR_BLUE, curses.COLOR_WHITE)], 1):  # title bar
+                curses.init_pair(i, fg, bg)
+            a = {"body": curses.color_pair(1), "title": curses.color_pair(2) | curses.A_BOLD,
+                 "status": curses.color_pair(3), "resp": curses.color_pair(4),
+                 "ok": curses.color_pair(5) | curses.A_BOLD, "err": curses.color_pair(6) | curses.A_BOLD,
+                 "warn": curses.color_pair(2) | curses.A_BOLD, "bar": curses.color_pair(7) | curses.A_BOLD,
+                 "head": curses.color_pair(1) | curses.A_BOLD}
+        else:
+            n, b, r = curses.A_NORMAL, curses.A_BOLD, curses.A_REVERSE
+            a = {"body": n, "title": b, "status": r, "resp": n, "ok": n, "err": b,
+                 "warn": b, "bar": r, "head": b}
+        self.a = a
+        scr.bkgd(" ", a["body"])
+
+    # -- drawing helpers
+    def put(self, y, x, text, attr, width=None):
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        room = w - x - (1 if y == h - 1 else 0)
+        if width is not None:
+            room = min(room, width)
+        if room <= 0:
+            return
+        try:
+            self.scr.addstr(y, x, text[:room], attr)
+        except self.c.error:
+            pass
+
+    def frame(self, y, x, h, w, title):
+        c, s = self.c, self.scr
+        s.attrset(self.a["body"])
+        try:
+            s.addch(y, x, c.ACS_ULCORNER)
+            s.hline(y, x + 1, c.ACS_HLINE, w - 2)
+            s.addch(y, x + w - 1, c.ACS_URCORNER)
+            s.vline(y + 1, x, c.ACS_VLINE, h - 2)
+            s.vline(y + 1, x + w - 1, c.ACS_VLINE, h - 2)
+            s.addch(y + h - 1, x, c.ACS_LLCORNER)
+            s.hline(y + h - 1, x + 1, c.ACS_HLINE, w - 2)
+            s.addch(y + h - 1, x + w - 1, c.ACS_LRCORNER)
+        except c.error:
+            pass
+        self.put(y, x + 2, " %s " % title, self.a["title"], w - 4)
+
+    def kv(self, y, x, w, key, value, attr=None):
+        value = str(value)
+        self.put(y, x, key.ljust(max(w - len(value), 0))[:w], self.a["body"], w)
+        self.put(y, x + max(w - len(value), 0), value, attr or self.a["head"], w)
+
+    def now(self):
+        return (self.stats.last_ts + 1) if self.static and self.stats.last_ts else time.time()
+
+    # -- screens
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < self.MIN_H or w < self.MIN_W:
+            self.put(0, 0, "dnstraf needs at least %dx%d; this terminal is %dx%d. q quits."
+                     % (self.MIN_W, self.MIN_H, w, h), self.a["body"])
+            scr.refresh()
+            return
+        left = " dnstraf %s  DNS traffic on %s" % (VERSION, self.where)
+        right = "%s  %s " % ("replay" if self.static else "up " + fmt_dur(time.time() - self.stats.started),
+                             time.strftime("%H:%M:%S"))
+        self.put(0, 0, (left + " " * w)[:w - len(right)] + right, self.a["bar"])
+        body = h - 2
+        if self.page == "stats":
+            self.draw_stats(1, 0, body, w)
+            self.draw_status(h - 1, w)
+            scr.refresh()
+            return
+        live_h = max(8, int(body * 0.48))
+        low_y, low_h = 1 + live_h, body - live_h
+        self.draw_live(1, 0, live_h, w)
+        if self.view == "types":
+            colw = 10 if w >= 116 else 8
+            tw = 12 + 5 * colw + 7 + 2
+            self.draw_types(low_y, 0, low_h, tw, colw)
+            self.draw_side(low_y, tw, low_h, w - tw)
+        else:
+            half = w // 2
+            self.draw_top("Top clients", self.stats.clients, low_y, 0, low_h, half)
+            self.draw_top("Top names", self.stats.names, low_y, half, low_h, w - half)
+        self.draw_status(h - 1, w)
+        scr.refresh()
+
+    def visible_events(self):
+        evs = self.frozen if self.frozen is not None else list(self.events)
+        if self.filter:
+            f = self.filter
+            evs = [e for e in evs if f in " ".join(
+                (e.qname, e.src, e.dst, label(e).lower(), e.proto.lower(),
+                 rcode_name(e.rcode).lower() if e.qr else ""))]
+        return evs
+
+    def draw_live(self, y, x, h, w):
+        title = "Live queries and responses"
+        if self.frozen is not None:
+            title += " [PAUSED]"
+        if self.filter:
+            title += " [filter: %s]" % self.filter
+        self.frame(y, x, h, w, title)
+        inner, rows = w - 2, h - 3
+        flags = inner >= 100
+        cw = 19 if inner < 100 else min(46, int(inner * 0.3))   # names need the room on narrow screens
+        nw = inner - (8 + 1 + 4 + 1 + 1 + 1 + cw + 1 + 7 + 1 + 1 + 8 + 1 + 5 + (9 if flags else 0))
+        fmt = "%-8s %-4s %-1s %-" + str(cw) + "s %-7s %-" + str(nw) + "s %-8s %5s" + (" %-8s" if flags else "")
+        head = ("Time", "Prot", "", "Client", "Type", "Name", "Rcode", "Size") + (("Flags",) if flags else ())
+        self.put(y + 1, x + 1, fmt % head, self.a["head"], inner)
+        evs = self.visible_events()
+        self.scroll = max(0, min(self.scroll, len(evs) - rows))
+        end = len(evs) - self.scroll
+        for i, e in enumerate(evs[max(0, end - rows):end]):
+            addr, port = client_of(e)
+            client = "%s#%d" % (addr, port)
+            if len(client) > cw:            # drop the port before cutting the address
+                client = addr if len(addr) <= cw else "~" + addr[-(cw - 1):]
+            name = e.qname if len(e.qname) <= nw else e.qname[:nw - 1] + "~"
+            rc = rcode_name(e.rcode) if e.qr else ""
+            cells = (time.strftime("%H:%M:%S", time.localtime(e.ts)), e.proto, "R" if e.qr else "Q",
+                     client, label(e)[:7], name, rc, e.size) + ((",".join(e.flags),) if flags else ())
+            line = fmt % cells
+            row = y + 2 + i
+            self.put(row, x + 1, line, self.a["resp"] if e.qr else self.a["body"], inner)
+            if rc:
+                col = 8 + 1 + 4 + 1 + 1 + 1 + cw + 1 + 7 + 1 + nw + 1
+                attr = self.a["ok"] if rc == "NOERROR" else self.a["warn"] if rc == "NXDOMAIN" else self.a["err"]
+                self.put(row, x + 1 + col, rc, attr, min(8, inner - col))
+
+    def draw_types(self, y, x, h, w, colw):
+        names = ("UDP/IPv4", "UDP/IPv6", "TCP/IPv4", "TCP/IPv6") if colw >= 10 else PROTOS
+        self.frame(y, x, h, w, "Query types by protocol")
+        inner, rows = w - 2, h - 4
+        fmt = "%-12s" + ("%" + str(colw) + "s") * 5 + "%7s"
+        self.put(y + 1, x + 1, fmt % (("Type",) + names + ("Total", "%")), self.a["head"], inner)
+        tot = self.stats.proto_totals()
+        allq = sum(tot)
+        for i, (t, c) in enumerate(self.stats.type_rows(max(rows, 1))):
+            if i >= rows:
+                break
+            pct = "%.1f" % (100.0 * sum(c) / allq) if allq else "-"
+            vals = tuple(fmt_count(n) if n else "." for n in c)
+            attr = self.a["body"] if sum(c) else self.a["resp"]
+            self.put(y + 2 + i, x + 1, fmt % ((t,) + vals + (fmt_count(sum(c)), pct)), attr, inner)
+        self.put(y + h - 2, x + 1, fmt % (("All",) + tuple(fmt_count(n) for n in tot) + (fmt_count(allq), "")),
+                 self.a["head"], inner)
+
+    def draw_side(self, y, x, h, w):
+        self.frame(y, x, h, w, "Responses")
+        iw, row, last = w - 3, y + 1, y + h - 2
+        st, now = self.stats, self.now()
+        rc = st.rcode_totals()
+        names = ["NOERROR", "NXDOMAIN", "REFUSED", "SERVFAIL"]
+        names += [r for r, _ in rc.most_common() if r not in names]
+        lines = []
+        wide = iw >= 44                     # room for a column per protocol
+        if wide:
+            self.kv(row, x + 2, iw, "Rcode", ("%7s" * 5) % (PROTOS + ("Total",)), self.a["head"])
+            row += 1
+        for name in names:
+            attr = self.a["ok"] if name == "NOERROR" else self.a["warn"] if name == "NXDOMAIN" else self.a["err"]
+            n = rc.get(name, 0)
+            if wide:
+                per = tuple(fmt_count(st.responses[(name, p)]) if st.responses[(name, p)] else "." for p in PROTOS)
+                lines.append((name, "%7s" * 5 % (per + (fmt_count(n),)), attr if n else None))
+            else:
+                lines.append((name, fmt_count(n), attr if n else None))
+        lines.append(("", "", None))
+        for win in (1, 10, 60):
+            lines.append(("q/s %ds" % win, "%.1f" % st.rate(win, now), None))
+        alln = sum(st.proto_totals())
+        lines.append(("TCP conns", fmt_count(sum(st.tcp_conns.values())), None))
+        lines.append(("DNSSEC OK", "%d%%" % (100 * st.do // alln) if alln else "-", None))
+        lines.append(("truncated", fmt_count(st.tc), None))
+        for op, n in st.opcodes.most_common():
+            lines.append((op, fmt_count(n), None))
+        lines.append(("undecoded", fmt_count(sum(st.undecoded.values())), None))
+        for key, val, attr in lines:
+            if row > last:
+                break
+            if key:
+                self.kv(row, x + 2, iw, key, val, attr)
+            row += 1
+
+    def draw_top(self, title, counter, y, x, h, w):
+        self.frame(y, x, h, w, title + " (queries)")
+        inner, rows = w - 2, h - 3
+        total = sum(counter.values()) or 1
+        nw = inner - 18
+        self.put(y + 1, x + 1, "%-*s %9s %6s" % (nw, "", "Queries", "%"), self.a["head"], inner)
+        for i, (k, n) in enumerate(counter.most_common(rows)):
+            k = k if len(k) <= nw else k[:nw - 1] + "~"
+            self.put(y + 2 + i, x + 1, "%-*s %9s %5.1f%%" % (nw, k, fmt_count(n), 100.0 * n / total),
+                     self.a["body"], inner)
+
+    # -- statistics page
+    def draw_stats(self, y, x, h, w):
+        if w >= 150:                            # side by side only when zone names still fit
+            self.draw_bandwidth(y, x, h, 66)
+            self.draw_zones(y, x + 66, h, w - 66)
+        else:
+            bh = max(10, min(h - 10, 17))       # at 80x24: 12 rows each way, all of it fits
+            self.draw_bandwidth(y, x, bh, w)
+            self.draw_zones(y + bh, x, h - bh, w)
+
+    def draw_bandwidth(self, y, x, h, w):
+        st, now, port = self.stats, self.now(), self.args.port
+        self.frame(y, x, h, w, "Bandwidth to and from port %d (IP bytes)" % port)
+        inner, room = w - 2, h - 3
+        cw = max(12, min(16, (inner - 14) // 3 - 1))
+        fmt = "%-14s" + (" %" + str(cw) + "s") * 3
+        self.put(y + 1, x + 1, fmt % ("", "In (to :%d)" % port, "Out (from :%d)" % port, "Total"),
+                 self.a["head"], inner)
+        bi, bo = st.wire_total("in"), st.wire_total("out")
+        pi, po = st.wire_total("in", "packets"), st.wire_total("out", "packets")
+        rows = [("Bytes", fmt_bytes(bi), fmt_bytes(bo), fmt_bytes(bi + bo)),
+                ("Packets", fmt_count(pi), fmt_count(po), fmt_count(pi + po))]
+        for win in (1, 10, 60):
+            r = st.bandwidth(win, now)
+            rows.append(("Rate %ds" % win, fmt_bps(r[0]), fmt_bps(r[1]), fmt_bps(r[0] + r[1])))
+        pk = st.peak(now)
+        rows.append(("Peak second", fmt_bps(pk[0]), fmt_bps(pk[1]), fmt_bps(pk[2])))
+        rows.append(None)
+        avg_q = st.payload["query"] // st.total_q if st.total_q else 0
+        avg_r = st.payload["response"] // st.total_r if st.total_r else 0
+        rows.append(("Avg DNS msg", "%d B" % avg_q if st.total_q else "-", "%d B" % avg_r if st.total_r else "-", ""))
+        rows.append(("Largest resp", "", fmt_bytes(st.largest) if st.total_r else "-", ""))
+        protos = [(p, fmt_bytes(st.wire[(p, "in")]), fmt_bytes(st.wire[(p, "out")]),
+                   fmt_bytes(st.wire[(p, "in")] + st.wire[(p, "out")])) for p in PROTOS]
+        rows += [None] + protos
+        for i, row in enumerate(rows[:room]):
+            if row:
+                self.put(y + 2 + i, x + 1, fmt % row, self.a["head"] if i < 1 else self.a["body"], inner)
+
+    def draw_zones(self, y, x, h, w):
+        st = self.stats
+        known = len(st.zonemap.zones)
+        self.frame(y, x, h, w, "Top 5 requested zones" + ("" if known else " (zone list unknown, guessed)"))
+        inner, room = w - 2, h - 3
+        fixed = 9 + 7 + 11 + 9 + 9
+        nw = max(10, inner - fixed)
+        fmt = "%-" + str(nw) + "s%9s%7s%11s%9s%9s"
+        self.put(y + 1, x + 1, fmt % ("Zone", "Queries", "%", "Resp bytes", "NXDOMAIN", "REFUSED"),
+                 self.a["head"], inner)
+        top = st.top_zones(5)
+        allq = sum(st.zones.values())
+        lines = []
+        for z, served, q, b, nx, rf in top:
+            label_ = ("" if served else "*") + z
+            if len(label_) > nw - 1:
+                label_ = label_[:nw - 2] + "~"
+            lines.append((fmt % (label_, fmt_count(q), "%.1f" % (100.0 * q / allq), fmt_bytes(b),
+                                 fmt_count(nx) if nx else ".", fmt_count(rf) if rf else "."),
+                          self.a["body"] if served else self.a["resp"]))
+        if not top:
+            lines.append(("  no queries yet", self.a["resp"]))
+        rest = len(st.zones) - len(top)
+        if rest > 0:
+            rq = allq - sum(t[2] for t in top)
+            lines.append((fmt % ("%d other zone%s" % (rest, "s" if rest > 1 else ""), fmt_count(rq),
+                                 "%.1f" % (100.0 * rq / allq), "", "", ""), self.a["resp"]))
+        notes = []
+        if any(not t[1] for t in top):
+            notes.append("* not served here")
+        notes.append("%d zones served here" % known if known else "served zones: --zones")
+        lines.append(("  " + ";  ".join(notes), self.a["resp"]))
+        for i, (text, attr) in enumerate(lines[:room]):
+            self.put(y + 2 + i, x + 1, text, attr, inner)
+
+    def draw_status(self, y, w):
+        right = "%s queries  %s responses " % (fmt_count(self.stats.total_q), fmt_count(self.stats.total_r))
+        if self.page == "stats":
+            right = "%s total  %s queries " % (fmt_bytes(self.stats.wire_total()), fmt_count(self.stats.total_q))
+            line = (" q Quit  s Monitor  r Reset" + " " * w)[:max(w - 1 - len(right), 0)] + right
+            self.put(y, 0, line, self.a["status"])
+            return
+        keys = " q Quit  p Pause  r Reset  t %s  s Stats  / Filter  Up/Down Scroll  End Live" % (
+            "Top talkers" if self.view == "types" else "Types")
+        if len(keys) + len(right) >= w:
+            keys = " q Quit  p Pause  r Reset  t %s  s Stats  / Filter" % ("Top" if self.view == "types" else "Types")
+        line = (keys + " " * w)[:max(w - 1 - len(right), 0)] + right
+        self.put(y, 0, line, self.a["status"])
+
+    # -- input
+    def prompt_filter(self):
+        c, scr = self.c, self.scr
+        h, w = scr.getmaxyx()
+        prompt = " Filter (part of a name, client, type or rcode; empty clears): "
+        self.put(h - 1, 0, prompt + " " * w, self.a["status"])
+        scr.nodelay(False)
+        c.echo()
+        try:
+            c.curs_set(1)
+        except c.error:
+            pass
+        try:
+            raw = scr.getstr(h - 1, min(len(prompt), w - 2), max(w - len(prompt) - 2, 1))
+        except c.error:
+            raw = b""
+        c.noecho()
+        try:
+            c.curs_set(0)
+        except c.error:
+            pass
+        scr.nodelay(True)
+        self.filter = raw.decode("utf-8", "replace").strip().lower()
+        self.scroll = 0
+
+    def pause(self, on):
+        if on and self.frozen is None:
+            self.frozen = list(self.events)
+        elif not on:
+            self.frozen, self.scroll = None, 0
+
+    def key(self, ch):
+        c = self.c
+        if ch in (ord("q"), ord("Q"), ord("x"), ord("X")):
+            return "quit"
+        h = self.scr.getmaxyx()[0]
+        page = max(1, int((h - 2) * 0.48) - 3)
+        if ch in (ord("p"), ord("P"), ord(" ")):
+            self.pause(self.frozen is None)
+        elif ch in (ord("r"), ord("R")):
+            self.stats.reset()
+            self.events.clear()
+            if self.frozen is not None:
+                self.frozen = []
+        elif ch in (ord("t"), ord("T")):
+            self.view = "top" if self.view == "types" else "types"
+        elif ch in (ord("s"), ord("S")):
+            self.page = "stats" if self.page == "monitor" else "monitor"
+        elif ch == ord("/"):
+            self.prompt_filter()
+        elif ch in (c.KEY_UP, ord("k")):
+            self.pause(True)
+            self.scroll += 1
+        elif ch in (c.KEY_DOWN, ord("j")):
+            self.scroll = max(0, self.scroll - 1)
+        elif ch == c.KEY_PPAGE:
+            self.pause(True)
+            self.scroll += page
+        elif ch == c.KEY_NPAGE:
+            self.scroll = max(0, self.scroll - page)
+        elif ch in (c.KEY_END, 27):
+            self.pause(False)
+        return None
+
+    def snapshot(self, path):
+        """Save the screen as text, line-drawing characters included (a test aid)."""
+        c = self.c
+        acs = {"q": "─", "x": "│", "l": "┌", "k": "┐", "m": "└", "j": "┘"}
+        h, w = self.scr.getmaxyx()
+        with open(path, "w", encoding="utf-8") as f:
+            for y in range(h):
+                row = []
+                for x in range(w - 1 if y == h - 1 else w):
+                    cell = self.scr.inch(y, x)
+                    ch = chr(cell & c.A_CHARTEXT)
+                    row.append(acs.get(ch, ch) if cell & c.A_ALTCHARSET else ch)
+                f.write("".join(row).rstrip() + "\n")
+
+
+def run_ui(scr, args, source, engine, where):
+    disp = Display(scr, engine.stats, args, where)
+    engine.keep = disp.events
+    if isinstance(source, PcapSource):
+        for ts, pkt in source.packets():
+            engine.feed(ts, pkt)
+        source = None
+    started, next_draw = time.time(), 0.0
+    next_zones = started + 300
+    while True:
+        now = time.time()
+        if (args.zones or "auto") == "auto" and source is not None and now >= next_zones:
+            engine.stats.zonemap.update(load_zones("auto"))     # zones added since we started
+            next_zones = now + 300
+        if now >= next_draw:
+            disp.draw()
+            if args.snapshot and now - started >= args.snapshot_after:
+                disp.snapshot(args.snapshot)
+                return
+            next_draw = now + args.interval
+        fds = [sys.stdin] + ([source] if source is not None else [])
+        try:
+            ready = select.select(fds, [], [], max(0.0, next_draw - time.time()))[0]
+        except InterruptedError:
+            ready = []
+        if source is not None and source in ready:
+            for ts, pkt in source.read():
+                engine.feed(ts, pkt)
+        while True:
+            ch = scr.getch()
+            if ch == -1:
+                break
+            if disp.key(ch) == "quit":
+                return
+            next_draw = 0.0
+
+
+# ------------------------------------------------------------------ main
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="dnstraf", description="Live DNS traffic monitor (iptraf-ng style).",
+        epilog="Keys: q quit, p pause, r reset, t top clients/names, s statistics page, / filter, arrows scroll.")
+    p.add_argument("-i", "--interface", help="capture on one interface (default: all, loopback included)")
+    p.add_argument("-P", "--port", type=int, default=53, help="DNS port to watch (default 53)")
+    p.add_argument("-r", "--pcap", metavar="FILE", help="read a pcap file instead of capturing ('-' = stdin, with --dump)")
+    p.add_argument("-d", "--dump", action="store_true", help="print one line per packet instead of the display")
+    p.add_argument("-j", "--json", action="store_true", help="like --dump, as JSON lines, then a JSON summary")
+    p.add_argument("-c", "--count", type=int, default=0, help="with --dump: stop after N packets")
+    p.add_argument("-s", "--seconds", type=float, default=0, help="with --dump: stop after N seconds")
+    p.add_argument("-l", "--log", metavar="FILE", help="also append every packet to FILE, tab-separated")
+    p.add_argument("-f", "--filter", metavar="TEXT", help="start with the live list filtered (as with /)")
+    p.add_argument("-z", "--zones", metavar="SPEC", default="auto",
+                   help="zones served here, for the top-zones table: 'auto' (ask pdnsutil or "
+                        "named-checkconf; the default), 'none', a comma list, or @FILE with one per line")
+    p.add_argument("--page", choices=("monitor", "stats"), default="monitor",
+                   help="start on this page (s switches between them)")
+    p.add_argument("--interval", type=float, default=0.5, help="screen refresh in seconds (default 0.5)")
+    p.add_argument("--snapshot", metavar="FILE", help=argparse.SUPPRESS)       # test aid: save the screen
+    p.add_argument("--snapshot-after", type=float, default=3.0, help=argparse.SUPPRESS)
+    p.add_argument("--version", action="version", version="dnstraf %s (%s)" % (VERSION, RELEASED))
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        raise SystemExit("dnstraf: --port must be 1-65535")
+    if args.pcap == "-" and not (args.dump or args.json):
+        raise SystemExit("dnstraf: reading a pcap from stdin works only with --dump or --json")
+    if args.pcap:
+        source, where = PcapSource(args.pcap), os.path.basename(args.pcap)
+    else:
+        source = LiveSource(args.interface, args.port)
+        if not source.filtered:
+            print("dnstraf: could not attach the kernel filter; filtering in user space", file=sys.stderr)
+        where = args.interface or "all interfaces"
+        if args.port != 53:
+            where += " port %d" % args.port
+    log = open(args.log, "a", buffering=1) if args.log else None
+    try:
+        zones = load_zones(args.zones)
+    except OSError as e:
+        raise SystemExit("dnstraf: --zones %s: %s" % (args.zones, e.strerror))
+    engine = Engine(Stats(ZoneMap(zones)), args.port, log)
+    signal.signal(signal.SIGTERM, _stop)
+    if args.dump or args.json:
+        run_dump(args, source, engine)
+        return 0
+    import curses
+    try:
+        curses.wrapper(run_ui, args, source, engine, where)
+    except (KeyboardInterrupt, Stop):
+        pass
+    if not args.snapshot:
+        print(engine.stats.summary_text())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

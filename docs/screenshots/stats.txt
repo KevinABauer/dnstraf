@@ -1,0 +1,30 @@
+ dnstraf 0.2.0  DNS traffic on demo.pcap                                                     replay  17:03:07
+┌─ Bandwidth to and from port 53 (IP bytes) ─────────────────────────────────────────────────────────────────┐
+│                    In (to :53)   Out (from :53)            Total                                           │
+│Bytes                 163.9 KiB        375.6 KiB        539.5 KiB                                           │
+│Packets                    2313             2007             4320                                           │
+│Rate 1s               576 bit/s       3.1 kbit/s       3.6 kbit/s                                           │
+│Rate 10s             6.6 kbit/s      14.5 kbit/s      21.0 kbit/s                                           │
+│Rate 60s             6.5 kbit/s      15.1 kbit/s      21.6 kbit/s                                           │
+│Peak second         32.4 kbit/s      83.6 kbit/s     114.2 kbit/s                                           │
+│                                                                                                            │
+│Avg DNS msg                43 B            168 B                                                            │
+│Largest resp                               931 B                                                            │
+│                                                                                                            │
+│UDP4                   83.7 KiB        229.4 KiB        313.0 KiB                                           │
+│UDP6                   46.1 KiB        110.5 KiB        156.6 KiB                                           │
+│TCP4                   19.8 KiB         23.1 KiB         42.8 KiB                                           │
+│TCP6                   14.4 KiB         12.7 KiB         27.1 KiB                                           │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Top 5 requested zones ────────────────────────────────────────────────────────────────────────────────────┐
+│Zone                                                             Queries      % Resp bytes NXDOMAIN  REFUSED│
+│example.com                                                         1148   61.9  219.5 KiB       81        .│
+│example.net                                                          319   17.2   46.1 KiB       72        .│
+│2.0.192.in-addr.arpa                                                 184    9.9   32.1 KiB        .        .│
+│*test                                                                 48    2.6    1.5 KiB        .       48│
+│*example.edu                                                          44    2.4    1.7 KiB        .       44│
+│3 other zones                                                        113    6.1                             │
+│  * not served here;  3 zones served here                                                                   │
+│                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q Quit  s Monitor  r Reset                                                    539.5 KiB total  1860 queries
