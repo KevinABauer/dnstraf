@@ -5,7 +5,8 @@
 #   packaging/test-build.sh RELEASE-TARBALL [arch|debian|fedora|el10 ...]
 #
 # Needs podman (or docker as PODMAN=docker). Every container is removed
-# afterwards, and memory is capped so a build can't starve the host. Each
+# afterwards, memory is capped so a build can't starve the host, and the
+# inputs are mounted read-only. Each
 # installed package replays the demo capture as a smoke test. Built packages
 # and lint output land in ./packaging-out/.
 set -uo pipefail
@@ -16,12 +17,11 @@ DISTROS=("${@:-arch debian fedora el10}")
 read -ra DISTROS <<<"${DISTROS[*]}"
 PODMAN=${PODMAN:-podman}
 VERSION=$(basename "$TARBALL" .tar.gz); VERSION=${VERSION#dnstraf-}
-W=$(mktemp -d)
+W=$(mktemp -d)          # mode 0700: nobody else can swap inputs or outputs
 OUT=$PWD/packaging-out
-mkdir -p "$OUT" "$W/out"
-cp -r "$HERE" "$W/packaging"
-cp "$TARBALL" "$W/"
-chmod -R a+rwX "$W"
+mkdir -p "$OUT" "$W/in" "$W/out"
+cp -r "$HERE" "$W/in/packaging"
+cp "$TARBALL" "$W/in/"
 trap 'rm -rf "$W"' EXIT
 
 # The smoke test every installed package runs: build the demo capture with the
@@ -39,7 +39,7 @@ echo "demo replay: $n DNS events decoded"
 
 run() { # IMAGE SCRIPT
   "$PODMAN" run --rm --memory=600m --memory-swap=2g -e V="$VERSION" -e SMOKE="$SMOKE" \
-    -v "$W":/w:Z "$1" bash -c "$2"
+    -v "$W/in":/w:ro,Z -v "$W/out":/out:Z "$1" bash -c "$2"
 }
 
 build_arch() {
@@ -50,10 +50,10 @@ pacman -Syu --noconfirm --needed base-devel namcap python >/dev/null 2>&1 ||
 useradd -m b && mkdir /home/b/p
 cp /w/packaging/arch/PKGBUILD /w/dnstraf-$V.tar.gz /home/b/p/ && chown -R b /home/b/p
 cd /home/b/p
-su b -c "makepkg --printsrcinfo > .SRCINFO && makepkg -f --noconfirm" > /w/out/arch-build.log 2>&1 || { tail -30 /w/out/arch-build.log; exit 1; }
-grep -E "passed|failed" /w/out/arch-build.log | tail -1
-cp .SRCINFO /w/out/arch.SRCINFO && cp *.pkg.tar.zst /w/out/
-echo "--- namcap"; { namcap PKGBUILD; namcap *.pkg.tar.zst; } | tee /w/out/arch-lint.txt
+su b -c "makepkg --printsrcinfo > .SRCINFO && makepkg -f --noconfirm" > /out/arch-build.log 2>&1 || { tail -30 /out/arch-build.log; exit 1; }
+grep -E "passed|failed" /out/arch-build.log | tail -1
+cp .SRCINFO /out/arch.SRCINFO && cp *.pkg.tar.zst /out/
+echo "--- namcap"; { namcap PKGBUILD; namcap *.pkg.tar.zst; } | tee /out/arch-lint.txt
 echo "--- files"; pacman -Qlp *.pkg.tar.zst | awk "{print \$2}" | grep -v "/$"
 pacman -U --noconfirm *.pkg.tar.zst >/dev/null
 bash -c "$SMOKE"'
@@ -69,10 +69,10 @@ mkdir /b && cd /b
 cp /w/dnstraf-$V.tar.gz dnstraf_$V.orig.tar.gz && tar -xzf dnstraf_$V.orig.tar.gz
 cp -r /w/packaging/debian dnstraf-$V/debian
 cd dnstraf-$V
-dpkg-buildpackage -us -uc > /w/out/debian-build.log 2>&1 || { tail -30 /w/out/debian-build.log; exit 1; }
-grep -E "passed|failed" /w/out/debian-build.log | tail -1
-cd /b && cp *.deb *.dsc *.debian.tar.* /w/out/
-echo "--- lintian"; lintian -I --pedantic --profile debian *.changes | tee /w/out/debian-lint.txt
+dpkg-buildpackage -us -uc > /out/debian-build.log 2>&1 || { tail -30 /out/debian-build.log; exit 1; }
+grep -E "passed|failed" /out/debian-build.log | tail -1
+cd /b && cp *.deb *.dsc *.debian.tar.* /out/
+echo "--- lintian"; lintian -I --pedantic --profile debian *.changes | tee /out/debian-lint.txt
 echo "--- uscan"; (cd dnstraf-$V && uscan --report-status --no-download 2>&1 | tail -3)
 echo "--- files"; dpkg -c dnstraf_*_all.deb | awk "{print \$6}" | grep -v "/$"
 apt-get install -y -qq ./dnstraf_*_all.deb >/dev/null
@@ -85,10 +85,10 @@ set -e
 dnf -y -q install rpm-build python3-devel man-db >/dev/null 2>&1
 dnf -y -q install rpmlint >/dev/null 2>&1 || true
 mkdir -p /b/SOURCES && cp /w/dnstraf-$V.tar.gz /b/SOURCES/
-rpmbuild -ba --define "_topdir /b" /w/packaging/rpm/dnstraf.spec > /w/out/'"$2"'-build.log 2>&1 || { tail -30 /w/out/'"$2"'-build.log; exit 1; }
-grep -E "passed|failed" /w/out/'"$2"'-build.log | tail -1
-cp /b/RPMS/noarch/*.rpm /b/SRPMS/*.rpm /w/out/
-if command -v rpmlint >/dev/null; then echo "--- rpmlint"; rpmlint /w/packaging/rpm/dnstraf.spec /b/RPMS/noarch/*.rpm /b/SRPMS/*.rpm | tee /w/out/'"$2"'-lint.txt; fi
+rpmbuild -ba --define "_topdir /b" /w/packaging/rpm/dnstraf.spec > /out/'"$2"'-build.log 2>&1 || { tail -30 /out/'"$2"'-build.log; exit 1; }
+grep -E "passed|failed" /out/'"$2"'-build.log | tail -1
+cp /b/RPMS/noarch/*.rpm /b/SRPMS/*.rpm /out/
+if command -v rpmlint >/dev/null; then echo "--- rpmlint"; rpmlint /w/packaging/rpm/dnstraf.spec /b/RPMS/noarch/*.rpm /b/SRPMS/*.rpm | tee /out/'"$2"'-lint.txt; fi
 echo "--- requires"; rpm -qp --requires /b/RPMS/noarch/*.rpm | grep -v rpmlib
 echo "--- files"; rpm -qlp /b/RPMS/noarch/*.rpm
 dnf -y -q install /b/RPMS/noarch/*.rpm >/dev/null 2>&1
