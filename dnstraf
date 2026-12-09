@@ -562,11 +562,29 @@ class Stats:
         return [(z, s, q, self.zone_out[(z, s)], self.zone_rc[(z, s, 3)], self.zone_rc[(z, s, 5)])
                 for (z, s), q in self.zones.most_common(n)]
 
+    CAP, KEEP = 50000, 20000          # per-key tables: trim to KEEP once past CAP
+
+    def _tick(self):
+        """Every event: keep the per-client, per-name and per-zone tables bounded."""
+        self._adds += 1
+        if self._adds % 5000:
+            return
+        for c in (self.clients, self.names, self.zones):
+            if len(c) > self.CAP:
+                keep = c.most_common(self.KEEP)
+                c.clear()
+                c.update(dict(keep))
+        if len(self.zone_out) > self.CAP or len(self.zone_rc) > self.CAP:
+            for c in (self.zone_out, self.zone_rc):      # they follow the busiest zones
+                for k in [k for k in c if k[:2] not in self.zones]:
+                    del c[k]
+
     def add(self, ev):
         if self.first_ts is None:
             self.first_ts = ev.ts
         self.last_ts = ev.ts if self.last_ts is None else max(self.last_ts, ev.ts)
         self.bytes[ev.proto] += ev.size
+        self._tick()
         zone = self.zonemap.zone_of(ev.qname) if ev.opcode == 0 else None
         if ev.qr:
             self.total_r += 1
@@ -575,7 +593,9 @@ class Stats:
             self.largest = max(self.largest, ev.size)
             if "tc" in ev.flags:
                 self.tc += 1
-            if zone:
+            # Responses only add a zone while there's room, or for a zone already
+            # counted: forged "responses" with random names can't grow the table.
+            if zone and (zone in self.zones or len(self.zone_out) < self.CAP):
                 self.zone_out[zone] += ev.size
                 if ev.rcode in (3, 5):
                     self.zone_rc[zone + (ev.rcode,)] += 1
@@ -596,17 +616,6 @@ class Stats:
             self.ring[-1][1] += 1
         else:
             self.ring.append([sec, 1])
-        self._adds += 1
-        if self._adds % 5000 == 0:               # keep the top-N counters bounded
-            for c in (self.clients, self.names, self.zones):
-                if len(c) > 50000:
-                    keep = c.most_common(20000)
-                    c.clear()
-                    c.update(dict(keep))
-            if len(self.zone_out) > 50000:       # their side tables follow the busiest zones
-                for c in (self.zone_out, self.zone_rc):
-                    for k in [k for k in c if k[:2] not in self.zones]:
-                        del c[k]
 
     def other(self, kind, proto):
         (self.tcp_conns if kind == "syn" else self.undecoded)[proto] += 1

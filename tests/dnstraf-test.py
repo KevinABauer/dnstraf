@@ -296,6 +296,18 @@ check("peak second in bit/s (in, out, both)", (800, 2400, 3200), st.peak(104))
 check("rate over 4 complete seconds", (300.0, 620.0), st.bandwidth(4, 104))
 check("rate over the last complete second only", (800.0, 2400.0), st.bandwidth(1, 101.9))
 
+st = dt.Stats()
+for i in range(120000):          # forged responses, every one a new name, no queries at all
+    st.add(dt.Event(1000.0 + i / 1000.0, "UDP4", "192.0.2.53", 53, "198.51.100.7", 4000, True, 0, 1,
+                    "x.n%d.org" % i, 3, 60, ()))
+check("forged responses can't grow the per-zone tables past the cap", (True, True, 0),
+      (len(st.zone_out) <= st.CAP, len(st.zone_rc) <= st.CAP, len(st.zones)))
+for i in range(120000):          # a scan: every query a new name
+    st.add(dt.Event(2000.0 + i / 1000.0, "UDP4", "198.51.100.%d" % (i % 250), 4000, "192.0.2.53", 53,
+                    False, 0, 1, "y.m%d.net" % i, 0, 40, ()))
+check("a random-name scan keeps names, clients and zones bounded", True,
+      max(len(st.names), len(st.zones), len(st.clients)) <= st.CAP + 5000)
+
 zf = os.path.join(tmp, "zones.txt")
 with open(zf, "w") as f:
     f.write("# served here\nexample.com\n\nexample.net  extra words ignored\n")

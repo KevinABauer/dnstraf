@@ -151,7 +151,7 @@ Details, limits and the design decisions are in [docs/design.md](docs/design.md)
 ## Tests
 
 ```sh
-python3 tests/dnstraf-test.py     # offline, any OS, no root: 80 checks
+python3 tests/dnstraf-test.py     # offline, any OS, no root: 82 checks
 sudo tests/dnstraf-live.sh        # on a Linux box with dig: 26 live checks
 ```
 
