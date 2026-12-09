@@ -75,6 +75,11 @@ if zonelist:
     checks.append(("served zones read from the local server (%d)" % s["zones_known"], s["zones_known"] > 0))
 if answering:
     checks.append(("bandwidth: responses counted from port 53", s["bandwidth"]["from_port"]["bytes"] > 0))
+    answered = [e for e in ev if e["qr"] == "R" and e.get("latency_ms") is not None]
+    checks.append(("response times measured (%d, p50 %s ms)" % (s["latency"]["answered"], s["latency"]["p50_ms"]),
+                   len(answered) >= n4 + n6 and s["latency"]["answered"] >= len(answered)))
+    checks.append(("response times are plausible (under a second)", all(0 <= e["latency_ms"] < 1000 for e in answered)))
+checks.append(("abuse detection reports (%d active)" % len(s["abuse"]["active"]), "active" in s["abuse"]))
 if answering:
     checks += [
         ("TCP4 MX queries seen", c("MX", "TCP4") >= n4),
@@ -182,7 +187,8 @@ while IFS= read -r line; do
 done < "$T/check2.txt"
 
 printf '\n# screen\n'
-for shot in 80x24:monitor 120x32:monitor 80x24:stats 120x32:stats; do
+for shot in 80x24:monitor 120x32:monitor 80x24:stats 120x32:stats 80x24:latency 120x32:latency \
+            80x24:abuse 120x32:abuse; do
   size=${shot%:*} page=${shot#*:}
   python3 -I - "$TOOL" "$T/screen-$size-$page.txt" "${size%x*}" "${size#*x}" "$page" <<'PY' &
 import fcntl, os, pty, struct, sys, termios, time
@@ -214,15 +220,26 @@ PY
         [[ $scr == *"$want"* ]] || missing+=" [$want]"
       done
       for t in A AAAA TXT; do grep -Eq "^.{0,2}$t +[0-9.]" <<<"$scr" || missing+=" [row $t]"; done
-    else
+    elif [[ $page == stats ]]; then
       for want in "Bandwidth to and from port 53" "In (to :53)" "Out (from :53)" "Peak second" \
-                  "Top 5 requested zones" "Resp bytes" "s Monitor"; do
+                  "Top 5 requested zones" "Resp bytes" "m Monitor"; do
         [[ $scr == *"$want"* ]] || missing+=" [$want]"
       done
       # the footer: the served-zone count, or (no pdnsutil/named-checkconf here) a hint
       [[ $scr == *"zones served here"* || $scr == *"served zones: --zones"* ]] || missing+=" [zones footer]"
       grep -Eq "Bytes +[0-9.]+ (B|KiB|MiB)" <<<"$scr" || missing+=" [byte totals]"
       grep -Eq "^.{1,2}\*?[a-z0-9.-]+ +[0-9]+ +[0-9.]+ " <<<"$(grep -A6 'Top 5 requested' <<<"$scr")" || missing+=" [a zone row]"
+    elif [[ $page == latency ]]; then
+      for want in "Response times (query to response" "Answered" "No resp" "p95" "Last 60s" \
+                  "Distribution since start" "< 1 ms" "Slowest responses" "l Latency"; do
+        [[ $scr == *"$want"* ]] || missing+=" [$want]"
+      done
+      grep -Eq "^.All +[0-9]+ " <<<"$scr" || missing+=" [All row with answers]"
+    else
+      for want in "Abuse findings" "Clients by bytes sent to them" "Zones by NXDOMAIN" "Out/in" "a Abuse"; do
+        [[ $scr == *"$want"* ]] || missing+=" [$want]"
+      done
+      [[ $scr == *"nothing suspicious right now"* || $scr =~ (HIGH|MEDIUM|INFO) ]] || missing+=" [findings or all-clear]"
     fi
     [[ -z $missing ]] && ok "$page page at $size draws every panel" || bad "$page page at $size draws every panel" "missing:$missing"
     cp "$T/screen-$size-$page.txt" "$SHOTS/screen-$size-$page.txt"

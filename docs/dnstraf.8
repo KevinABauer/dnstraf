@@ -1,4 +1,4 @@
-.TH DNSTRAF 8 "2026-12-10" "dnstraf 0.2.0" "System Administration"
+.TH DNSTRAF 8 "2026-12-10" "dnstraf 0.3.0" "System Administration"
 .SH NAME
 dnstraf \- live DNS traffic monitor
 .SH SYNOPSIS
@@ -11,8 +11,10 @@ dnstraf \- live DNS traffic monitor
 .IR text ]
 .RB [ \-z
 .IR spec ]
+.RB [ \-a
+.IR key = value ,...]
 .RB [ \-\-page
-.BR monitor | stats ]
+.BR monitor | stats | latency | abuse ]
 .br
 .B dnstraf
 .BR \-\-dump | \-\-json
@@ -32,8 +34,14 @@ dnstraf \- live DNS traffic monitor
 captures DNS traffic (UDP and TCP, IPv4 and IPv6, port 53 by default) and shows
 it on a full-screen display in the style of iptraf-ng: a live list of queries and
 responses, query types by protocol, responses by return code with query rates,
-and the busiest clients and names. A second page shows bandwidth to and from the
-DNS port and the top 5 requested zones.
+and the busiest clients and names. Further pages show:
+.IP \(bu 2
+bandwidth to and from the DNS port and the top 5 requested zones;
+.IP \(bu 2
+response times (each query paired with its response);
+.IP \(bu 2
+signs of abuse: amplification, ANY abuse, query floods, random-subdomain attacks
+and REFUSED scanners.
 .PP
 Live capture uses a Linux packet socket with an in-kernel BPF filter and needs
 root or CAP_NET_RAW. Replaying a classic pcap file
@@ -102,7 +110,21 @@ turns it off.
 .BI @ file
 reads one zone per line. Anything else is a comma-separated list.
 .TP
-.BR \-\-page " " monitor | stats
+.BI \-a " key" = value ,... "\fR, \fP\-\-abuse " key = value ,...
+Abuse detection thresholds. Defaults:
+.BR window =60
+(seconds),
+.BR amplify =15
+(bytes out/in),
+.BR amplify_bytes =102400,
+.BR any =20,
+.BR qps =50,
+.BR nxdomain =50,
+.BR unique =30
+and
+.BR refused =20.
+.TP
+.BR \-\-page " " monitor | stats | latency | abuse
 Start on this page.
 .TP
 .BI \-\-interval " seconds"
@@ -115,8 +137,9 @@ Print the version and exit.
 .BR q ", " x
 Quit. The totals are printed to the terminal.
 .TP
-.B s
-Switch between the monitor and the statistics page.
+.BR m ", " s ", " l ", " a
+The monitor, statistics, response-time or abuse page. A page's own key goes
+back to the monitor.
 .TP
 .B t
 Lower half of the monitor: query types and responses, or top clients and names.
@@ -148,12 +171,53 @@ maps each query name to the longest served zone that contains it. Other names
 are grouped by their last two labels (three under in\-addr.arpa and ip6.arpa) and
 marked with
 .BR * .
+.SH RESPONSE-TIME PAGE
+A query waits until the response with the mirrored addresses and ports, the same
+message ID, type and name arrives; a retransmission restarts the clock. The time
+is measured at the capture point: on a server, how long it took to answer.
+Percentiles come from a log histogram and read at most about 12% high; counts,
+maximum and mean are exact. Queries unanswered after 5 seconds count as
+unanswered; responses without a query seen count as unmatched.
+.SH ABUSE PAGE
+Over the last
+.B window
+seconds:
+.TP
+.B AMPLIFY
+far more bytes sent to an address than it sent (usually a spoofed victim:
+rate-limit responses rather than block it);
+.TP
+.B ANY
+mostly ANY queries from an address;
+.TP
+.B FLOOD
+a high query rate from one address;
+.TP
+.B RANDOM
+many NXDOMAIN answers over many different names in one served zone (a
+random-subdomain attack);
+.TP
+.B SCANNER
+nearly every answer to an address was REFUSED (informational).
+.PP
+A finding ends after a whole quiet window. With
+.B \-\-dump
+or
+.BR \-\-json ,
+an alert line is printed when a finding starts.
+.SH FILES
+The
+.B \-\-log
+file has one tab-separated line per packet: time, protocol, Q/R, source address
+and port, destination address and port, opcode, type, name, rcode, size, flags,
+and the response time in milliseconds (or "\-").
 .SH EXIT STATUS
 0 on success; 1 with a message on standard error for usage and capture errors.
 .SH EXAMPLES
 .nf
 sudo dnstraf \-i eth0
 sudo dnstraf \-\-page stats
+sudo dnstraf \-\-page abuse \-\-abuse qps=200
 sudo dnstraf \-\-json \-s 60 > dns.json
 tcpdump \-w dns.pcap port 53; dnstraf \-r dns.pcap \-\-zones example.com
 .fi

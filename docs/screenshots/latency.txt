@@ -1,0 +1,30 @@
+ dnstraf 0.3.0  DNS traffic on demo.pcap   3 ABUSE: press a                                        replay  17:29:53
+┌─ Response times (query to response, at this capture point) ──────────────────────────────────────────────────────┐
+│            Answered  No resp      p50      p95      p99      Max     Mean                                        │
+│UDP4            1474        .   0.32ms   6.31ms   44.7ms    134ms   1.69ms                                        │
+│UDP6             533        .   0.25ms   7.94ms   70.8ms    149ms   1.98ms                                        │
+│TCP4             121        .   0.28ms   7.94ms   79.4ms    120ms   3.08ms                                        │
+│TCP6              39        .   0.25ms   17.8ms    105ms    105ms   3.51ms                                        │
+│All             2167        .   0.28ms   6.31ms   63.1ms    149ms   1.87ms                                        │
+│Last 60s         742            0.32ms   0.71ms   20.0ms                                                          │
+│Last 10s          98            0.32ms   6.31ms   70.8ms                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Distribution since start ───────────────────────┐┌─ Slowest responses ──────────────────────────────────────────┐
+│< 0.1 ms   #                                 1.6% ││  149ms UDP6 TXT    old.example.com NXDOMAIN 2001:db8:14::beef│
+│< 0.25 ms  ##################               31.4% ││  134ms UDP4 AAAA   example.com     NOERROR        203.0.113.9│
+│< 0.5 ms   ###############################  53.5% ││  126ms UDP4 NS     .               REFUSED     198.51.100.101│
+│< 1 ms     ####                              7.1% ││  125ms UDP6 AAAA   api.example.net NOERROR     2001:db8:c::53│
+│< 2.5 ms                                     0.2% ││  120ms TCP4 ANY    example.org     REFUSED     198.51.100.150│
+│< 10 ms    #                                 2.0% ││  112ms UDP4 AAAA   api.example.net NOERROR     198.51.100.230│
+│< 50 ms    ##                                3.0% ││  106ms UDP4 A      api.example.net NOERROR     198.51.100.230│
+│< 250 ms   #                                 1.1% ││  105ms TCP6 ANY    example.org     REFUSED      2001:db8:a::1│
+│>= 250 ms                                       . ││  102ms UDP4 HTTPS  www.example.com NOERROR        203.0.113.5│
+│                                                  ││ 98.7ms UDP6 SOA    test            REFUSED     2001:db8:c::53│
+│                                                  ││                                                              │
+│                                                  ││                                                              │
+│                                                  ││                                                              │
+│                                                  ││                                                              │
+│                                                  ││                                                              │
+│                                                  ││                                                              │
+└──────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────┘
+ q Quit  m Monitor  s Stats  l Latency  a Abuse  r Reset                              2172 queries  2167 responses

@@ -11,10 +11,14 @@ socket and an in-kernel BPF filter, and shows on a blue full-screen display:
   * top clients and top names (press t)
   * a statistics page (press s): total bandwidth in and out of the DNS port,
     current and peak rates, and the top 5 requested zones
+  * a response-time page (press l): query-to-response time percentiles by
+    protocol, their distribution and the slowest responses
+  * an abuse page (press a): amplification, ANY abuse, query floods, random
+    subdomain (NXDOMAIN) attacks and REFUSED scanners, with suggested actions
 
-Keys: q quit, p or space pause, r reset, t top clients/names, s statistics page,
-/ filter the live list, arrows and PgUp/PgDn scroll (scrolling pauses), End back
-to live.
+Keys: q quit, p or space pause, r reset, t top clients/names, s statistics,
+l response times, a abuse, m monitor, / filter the live list, arrows and
+PgUp/PgDn scroll (scrolling pauses), End back to live.
 
 Needs root (or CAP_NET_RAW) on Linux. Python standard library only.
 
@@ -25,8 +29,10 @@ Other modes:
 """
 
 import argparse
+import bisect
 import collections
 import ctypes
+import heapq
 import json
 import os
 import select
@@ -37,7 +43,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 RELEASED = "2026-12-10"
 
 QTYPES = {
@@ -55,13 +61,17 @@ RCODES = {
 OPCODES = {0: "QUERY", 1: "IQUERY", 2: "STATUS", 4: "NOTIFY", 5: "UPDATE", 6: "DSO"}
 PROTOS = ("UDP4", "UDP6", "TCP4", "TCP6")
 PINNED = ("A", "AAAA", "TXT")          # always shown first in the type table
+PAGE_KEYS = {ord(k): page for keys, page in (("mM", "monitor"), ("sS", "stats"), ("lL", "latency"),
+                                              ("aA", "abuse"))
+             for k in keys}            # pressing a page's key again goes back to the monitor
 
 ETH_P_ALL = 0x0003
 SO_ATTACH_FILTER = 26
 PACKET_OUTGOING = 4
 
 Event = collections.namedtuple(
-    "Event", "ts proto src sport dst dport qr opcode qtype qname rcode size flags")
+    "Event", "ts proto src sport dst dport qr opcode qtype qname rcode size flags qid latency",
+    defaults=(None, None))
 
 
 def type_name(t):
@@ -91,6 +101,20 @@ def fmt_dur(s):
     h, s = divmod(s, 3600)
     m, s = divmod(s, 60)
     return "%dh%02dm" % (h, m) if h else "%dm%02ds" % (m, s)
+
+
+def fmt_ms(sec):
+    """A response time, compactly: 0.21ms, 12.3ms, 456ms, 1.25s."""
+    if sec is None:
+        return "-"
+    ms = sec * 1000.0
+    if ms < 10:
+        return "%.2fms" % ms
+    if ms < 100:
+        return "%.1fms" % ms
+    if ms < 1000:
+        return "%dms" % ms
+    return "%.2fs" % sec
 
 
 def fmt_bytes(n):
@@ -300,10 +324,10 @@ def read_name(msg, off):
 
 
 def parse_dns(msg):
-    """dict with qr, opcode, qtype, qname, rcode (EDNS-extended) and flags."""
+    """dict with id, qr, opcode, qtype, qname, rcode (EDNS-extended) and flags."""
     if len(msg) < 12:
         raise ValueError("short header")
-    _id, flags, qd, an, ns, ar = struct.unpack("!HHHHHH", msg[:12])
+    qid, flags, qd, an, ns, ar = struct.unpack("!HHHHHH", msg[:12])
     if qd > 1:
         raise ValueError("more than one question")
     opcode = (flags >> 11) & 0xF
@@ -329,7 +353,7 @@ def parse_dns(msg):
             off = off2 + 10 + rdlen
     except (ValueError, struct.error):
         pass   # a cut-off message still tells us the question
-    return {"qr": bool(flags & 0x8000), "opcode": opcode, "qtype": qtype,
+    return {"id": qid, "qr": bool(flags & 0x8000), "opcode": opcode, "qtype": qtype,
             "qname": qname, "rcode": rcode, "flags": tuple(fl)}
 
 
@@ -393,7 +417,7 @@ def parse_ip(pkt, ts, port=53):
     except (ValueError, struct.error):
         return ("bad", kind)
     return Event(ts, kind, src, sport, dst, dport, d["qr"], d["opcode"], d["qtype"],
-                 d["qname"], d["rcode"], len(msg), d["flags"])
+                 d["qname"], d["rcode"], len(msg), d["flags"], d["id"])
 
 
 # ------------------------------------------------------------------ sources
@@ -490,14 +514,379 @@ class LiveSource:
         return out
 
 
+# ------------------------------------------------------------------ response times
+
+class Latency:
+    """Query-to-response times, as seen at the capture point: on a server, how
+    long it took to answer; on a client, the round trip. A query and its
+    response are paired on protocol, both addresses and ports, message ID,
+    type and name. A retransmitted query restarts the clock.
+
+    Percentiles come from a log histogram with 20 buckets a decade, so they
+    run at most about 12% high (and never above the exact maximum). Counts,
+    minimum, maximum and mean are exact. Memory is bounded: at most 200,000
+    queries wait for an answer, and they give up after TIMEOUT seconds."""
+
+    EDGES = [10 ** (-6 + i / 20.0) for i in range(141)]       # 1 us .. 10 s
+    TIMEOUT = 5.0
+    MAX_PENDING = 200000
+    BANDS = ((1e-4, "< 0.1 ms"), (2.5e-4, "< 0.25 ms"), (5e-4, "< 0.5 ms"), (1e-3, "< 1 ms"),
+             (2.5e-3, "< 2.5 ms"), (1e-2, "< 10 ms"), (5e-2, "< 50 ms"), (0.25, "< 250 ms"),
+             (None, ">= 250 ms"))
+
+    def __init__(self):
+        self.pending = collections.OrderedDict()     # pairing key -> query time, oldest first
+        self.hist = {p: [0] * (len(self.EDGES) + 1) for p in PROTOS}
+        self.recent = collections.deque(maxlen=120)  # [second, histogram over every protocol]
+        self.count = collections.Counter()           # protocol -> answered
+        self.sum = collections.Counter()             # protocol -> seconds
+        self.max = collections.Counter()
+        self.unanswered = collections.Counter()      # protocol -> timed out
+        self.unmatched = 0                           # responses without a query we saw
+        self.slowest = []                            # min-heap of the 10 slowest
+
+    @staticmethod
+    def _key(ev, query):
+        ends = (ev.src, ev.sport, ev.dst, ev.dport) if query else (ev.dst, ev.dport, ev.src, ev.sport)
+        return (ev.proto,) + ends + (ev.qid, ev.qtype, ev.qname)
+
+    def expire(self, now):
+        while self.pending:
+            k, ts = next(iter(self.pending.items()))
+            if now - ts <= self.TIMEOUT:
+                break
+            del self.pending[k]
+            self.unanswered[k[0]] += 1
+
+    def query(self, ev):
+        k = self._key(ev, True)
+        self.pending.pop(k, None)                    # a retransmission: time from the latest
+        self.pending[k] = ev.ts
+        self.expire(ev.ts)
+        if len(self.pending) > self.MAX_PENDING:
+            k, _ts = self.pending.popitem(last=False)
+            self.unanswered[k[0]] += 1
+
+    def response(self, ev):
+        """Seconds since the matching query, or None."""
+        ts = self.pending.pop(self._key(ev, False), None)
+        self.expire(ev.ts)
+        if ts is None:
+            self.unmatched += 1
+            return None
+        lat, p = max(ev.ts - ts, 0.0), ev.proto
+        i = bisect.bisect_left(self.EDGES, lat)
+        self.hist[p][i] += 1
+        sec = int(ev.ts)
+        if not self.recent or self.recent[-1][0] != sec:
+            self.recent.append([sec, [0] * (len(self.EDGES) + 1)])
+        self.recent[-1][1][i] += 1
+        self.count[p] += 1
+        self.sum[p] += lat
+        self.max[p] = max(self.max[p], lat)
+        entry = (lat, ev.ts, p, ev.dst, type_name(ev.qtype), ev.qname, rcode_name(ev.rcode))
+        if len(self.slowest) < 10:
+            heapq.heappush(self.slowest, entry)
+        elif lat > self.slowest[0][0]:
+            heapq.heapreplace(self.slowest, entry)
+        return lat
+
+    # -- reading it
+    def histogram(self, proto=None, window=None, now=None):
+        """Bucket counts for one protocol or all, overall or over the last WINDOW
+        complete seconds before NOW."""
+        if window is not None:
+            hi = int(now)
+            rows = [h for s, h in self.recent if hi - window <= s < hi]
+        else:
+            rows = [self.hist[proto]] if proto else list(self.hist.values())
+        return [sum(col) for col in zip(*rows)] if rows else [0] * (len(self.EDGES) + 1)
+
+    def percentile(self, hist, q, cap=None):
+        n = sum(hist)
+        if not n:
+            return None
+        acc, want = 0, q * n
+        for i, c in enumerate(hist):
+            acc += c
+            if acc >= want:
+                edge = self.EDGES[min(i, len(self.EDGES) - 1)]
+                return min(edge, cap) if cap else edge
+        return cap
+
+    def stats(self, proto=None, window=None, now=None):
+        """dict: answered, p50, p95, p99, max, mean (seconds)."""
+        h = self.histogram(proto, window, now)
+        n = sum(h)
+        if window is None:
+            protos = [proto] if proto else PROTOS
+            mx = max([self.max[p] for p in protos] or [0])
+            mean = sum(self.sum[p] for p in protos) / n if n else None
+        else:
+            mx, mean = None, None
+        return {"answered": n, "p50": self.percentile(h, 0.50, mx), "p95": self.percentile(h, 0.95, mx),
+                "p99": self.percentile(h, 0.99, mx), "max": mx if n else None, "mean": mean}
+
+    def bands(self, hist):
+        """[(label, count)] for the distribution chart."""
+        out = [[name, 0] for _b, name in self.BANDS]
+        for i, c in enumerate(hist):
+            if c:
+                hi = self.EDGES[min(i, len(self.EDGES) - 1)]
+                j = next(j for j, (b, _n) in enumerate(self.BANDS) if b is None or hi <= b * 1.001)
+                out[j][1] += c
+        return [tuple(o) for o in out]
+
+    def timed_out(self, proto=None, now=None):
+        """Unanswered, counting queries still waiting past TIMEOUT at NOW."""
+        late = sum(1 for k, ts in self.pending.items()
+                   if now is not None and now - ts > self.TIMEOUT and proto in (None, k[0]))
+        return (self.unanswered[proto] if proto else sum(self.unanswered.values())) + late
+
+    def summary(self, now):
+        def ms(v):
+            return None if v is None else round(v * 1000.0, 3)
+        out = {}
+        for p in (None,) + PROTOS:
+            s = self.stats(p)
+            if p and not s["answered"] and not self.timed_out(p, now):
+                continue
+            row = {"answered": s["answered"], "unanswered": self.timed_out(p, now)}
+            row.update({k + "_ms": ms(s[k]) for k in ("p50", "p95", "p99", "max", "mean")})
+            if p:
+                out.setdefault("by_proto", {})[p] = row
+            else:
+                out.update(row)
+        out["unmatched_responses"] = self.unmatched
+        out["slowest"] = [{"ms": ms(lat), "proto": p, "client": c, "qtype": t, "qname": n, "rcode": r}
+                          for lat, _ts, p, c, t, n, r in sorted(self.slowest, reverse=True)[:5]]
+        return out
+
+
+# ------------------------------------------------------------------ abuse detection
+
+class Window:
+    """Running per-key totals over the last SPAN seconds: each second's additions
+    are kept apart and subtracted again as they age out. Once CAP keys are
+    tracked, new keys fold into "(other)", so a scan can't exhaust memory."""
+
+    OTHER = "(other)"
+
+    def __init__(self, span, fields, cap=50000):
+        self.span, self.nf, self.cap = span, fields, cap
+        self.tot = {}
+        self.ring = collections.deque()      # [second, {key: [counts]}]
+
+    def age(self, now):
+        sec = int(now)
+        while self.ring and self.ring[0][0] <= sec - self.span:
+            for k, v in self.ring.popleft()[1].items():
+                t = self.tot[k]
+                for i, x in enumerate(v):
+                    t[i] -= x
+                if not any(t):
+                    del self.tot[k]
+
+    def add(self, ts, key, idx, n=1):
+        sec = int(ts)
+        if not self.ring or self.ring[-1][0] != sec:
+            self.ring.append([sec, {}])
+            self.age(ts)
+        if key not in self.tot and len(self.tot) >= self.cap:
+            key = self.OTHER
+        d = self.ring[-1][1].setdefault(key, [0] * self.nf)
+        d[idx] += n
+        t = self.tot.setdefault(key, [0] * self.nf)
+        t[idx] += n
+
+
+ABUSE_DEFAULTS = {
+    "amplify": 15.0,          # response bytes / query bytes for one client ...
+    "amplify_bytes": 102400,  # ... with at least this much sent to it in the window
+    "any": 20,                # ANY queries from one client that are also half of its queries
+    "qps": 50.0,              # one client's average queries per second
+    "nxdomain": 50,           # NXDOMAIN answers for one zone ...
+    "unique": 30,             # ... spread over at least this many different names
+    "refused": 20,            # REFUSED answers to one client, 90%+ of what it got
+    "window": 60,             # seconds the counts cover
+}
+
+
+def parse_abuse(spec):
+    """--abuse KEY=VALUE[,KEY=VALUE...] over ABUSE_DEFAULTS."""
+    out = dict(ABUSE_DEFAULTS)
+    for part in (spec or "").split(","):
+        if not part.strip():
+            continue
+        k, _, v = part.partition("=")
+        k = k.strip()
+        if k not in out:
+            raise SystemExit("dnstraf: --abuse: unknown setting %r (known: %s)" % (k, ", ".join(sorted(out))))
+        try:
+            out[k] = type(out[k])(float(v))
+        except ValueError:
+            raise SystemExit("dnstraf: --abuse: %s needs a number" % k)
+    return out
+
+
+class Abuse:
+    """Signs of abuse over a sliding window, evaluated once a second.
+
+    Per client (the sender of a query, the receiver of a response):
+      AMPLIFY  far more bytes sent to it than it sent: a reflection victim or a
+               probe for one; its address is usually spoofed
+      ANY      mostly ANY queries, the classic amplification query
+      FLOOD    a high query rate from one address
+      SCANNER  almost everything it asked was REFUSED (open-resolver scans,
+               zones not served here); informational
+    Per zone:
+      RANDOM   many NXDOMAIN answers for many different names: a random
+               subdomain ("water torture") attack
+    A finding stays active while its condition holds and ends after a quiet window."""
+
+    C_Q, C_IN, C_OUT, C_ANY, C_REF, C_RESP = range(6)
+    Z_Q, Z_NX = range(2)
+    SEVERITY = {"AMPLIFY": "high", "RANDOM": "high", "FLOOD": "high", "ANY": "medium", "SCANNER": "info"}
+
+    def __init__(self, limits=None):
+        self.lim = dict(limits or ABUSE_DEFAULTS)
+        span = int(self.lim["window"])
+        self.clients = Window(span, 6)
+        self.zones = Window(span, 2, cap=20000)
+        self.names = {}                  # zone -> {name: last second}, for unique counts
+        self.active = collections.OrderedDict()   # (kind, who) -> finding dict
+        self.ended = collections.deque(maxlen=50)
+        self.new = []                    # findings that just started, for --dump/--json
+        self.next_eval = None
+
+    def add(self, ev, zone):
+        if ev.opcode != 0:
+            return
+        if ev.qr:
+            c = ev.dst
+            self.clients.add(ev.ts, c, self.C_OUT, ev.size)
+            self.clients.add(ev.ts, c, self.C_RESP)
+            if ev.rcode == 5:
+                self.clients.add(ev.ts, c, self.C_REF)
+            if ev.rcode == 3 and zone and zone[1]:
+                self.zones.add(ev.ts, zone[0], self.Z_NX)
+                names = self.names.get(zone[0])
+                if names is None and len(self.names) < 20000:
+                    names = self.names[zone[0]] = {}
+                if names is not None and (ev.qname in names or len(names) < 5000):
+                    names[ev.qname] = int(ev.ts)
+        else:
+            c = ev.src
+            self.clients.add(ev.ts, c, self.C_Q)
+            self.clients.add(ev.ts, c, self.C_IN, ev.size)
+            if ev.qtype == 255:
+                self.clients.add(ev.ts, c, self.C_ANY)
+            if zone and zone[1]:
+                self.zones.add(ev.ts, zone[0], self.Z_Q)
+        if self.next_eval is None or ev.ts >= self.next_eval:
+            self.evaluate(ev.ts)
+
+    def unique(self, zone, now):
+        names = self.names.get(zone)
+        if not names:
+            return 0
+        cut = int(now) - int(self.lim["window"])
+        for n in [n for n, s in names.items() if s <= cut]:
+            del names[n]
+        return len(names)
+
+    def check(self, now):
+        """{(kind, who): (evidence, score)} for every condition that holds now."""
+        lim, span, hits = self.lim, float(self.lim["window"]), {}
+        self.clients.age(now)
+        self.zones.age(now)
+        for c, t in self.clients.tot.items():
+            if c == Window.OTHER:
+                continue
+            q, b_in, b_out, n_any, n_ref, n_resp = t
+            if b_out >= lim["amplify_bytes"] and b_in and b_out / float(b_in) >= lim["amplify"]:
+                hits[("AMPLIFY", c)] = ("x%.0f bytes out/in, %s sent to it, %d queries" % (
+                    b_out / float(b_in), fmt_bytes(b_out), q), b_out)
+            if n_any >= lim["any"] and n_any * 2 >= q:
+                hits[("ANY", c)] = ("%d ANY queries, %d%% of its %d" % (n_any, 100 * n_any // max(q, 1), q), n_any)
+            if q / span >= lim["qps"]:
+                hits[("FLOOD", c)] = ("%.0f queries/s over %ds (%d)" % (q / span, span, q), q)
+            if n_ref >= lim["refused"] and n_ref * 10 >= n_resp * 9:
+                hits[("SCANNER", c)] = ("%d of %d answers REFUSED" % (n_ref, n_resp), n_ref)
+        for z, t in self.zones.tot.items():
+            if z == Window.OTHER:
+                continue
+            q, nx = t
+            if nx >= lim["nxdomain"]:     # no share test: a busy zone under attack still answers most queries
+                u = self.unique(z, now)
+                if u >= lim["unique"]:
+                    hits[("RANDOM", z)] = ("%d NXDOMAIN of %d queries, %d different names" % (nx, q, u), nx)
+        for z in [z for z in self.names if z not in self.zones.tot]:
+            del self.names[z]
+        return hits
+
+    def evaluate(self, now):
+        self.next_eval = int(now) + 1
+        hits = self.check(now)
+        for key, (evidence, score) in hits.items():
+            f = self.active.get(key)
+            if f is None:
+                f = {"kind": key[0], "who": key[1], "severity": self.SEVERITY[key[0]], "first": now}
+                self.active[key] = f
+                self.new.append(f)
+            f.update(evidence=evidence, score=score, last=now)
+        for key in [k for k, f in self.active.items() if k not in hits and now - f["last"] > self.lim["window"]]:
+            f = self.active.pop(key)
+            f["ended"] = now
+            self.ended.append(f)
+
+    def findings(self, include_info=True):
+        order = {"high": 0, "medium": 1, "info": 2}
+        fs = [f for f in self.active.values() if include_info or f["severity"] != "info"]
+        return sorted(fs, key=lambda f: (order[f["severity"]], -f["score"]))
+
+    def top_clients(self, n=5):
+        """[(client, queries, bytes in, bytes out)] by bytes sent to them, this window."""
+        rows = [(c, t[self.C_Q], t[self.C_IN], t[self.C_OUT]) for c, t in self.clients.tot.items() if c != Window.OTHER]
+        return sorted(rows, key=lambda r: -r[3])[:n]
+
+    def top_nx_zones(self, now, n=5):
+        rows = [(z, t[self.Z_Q], t[self.Z_NX]) for z, t in self.zones.tot.items() if z != Window.OTHER and t[self.Z_NX]]
+        rows.sort(key=lambda r: -r[2])
+        return [(z, q, nx, self.unique(z, now)) for z, q, nx in rows[:n]]
+
+    @staticmethod
+    def suggestion(f):
+        """A firewall rule to consider, or advice, for one finding."""
+        who = f["who"]
+        if f["kind"] == "RANDOM":
+            return "%s: rate-limit NXDOMAIN answers (dnsdist, BIND rate-limit, Knot rrl)" % who
+        if f["kind"] == "SCANNER":
+            return "%s: nothing to do; REFUSED is the right answer" % who
+        fam = "ip6" if ":" in who else "ip"
+        rule = "nft add rule inet filter input %s saddr %s meta l4proto { tcp, udp } th dport 53 drop" % (fam, who)
+        if f["kind"] == "AMPLIFY":
+            return "%s is probably a spoofed victim: rate-limit responses rather than block it" % who
+        return rule
+
+    def summary(self):
+        def clean(f):
+            return {k: (round(v, 3) if isinstance(v, float) else v) for k, v in f.items()}
+        return {"active": [clean(f) for f in self.findings()], "ended": [clean(f) for f in self.ended],
+                "limits": self.lim}
+
+
 # ------------------------------------------------------------------ statistics
 
 class Stats:
-    def __init__(self, zonemap=None):
+    def __init__(self, zonemap=None, abuse_limits=None):
         self.zonemap = zonemap or ZoneMap()
+        self.abuse_limits = abuse_limits or ABUSE_DEFAULTS
         self.reset()
 
     def reset(self):
+        self.lat = Latency()
+        self.abuse = Abuse(self.abuse_limits)
         self.wire = collections.Counter()         # (proto, "in"/"out") -> IP bytes
         self.packets = collections.Counter()      # (proto, "in"/"out")
         self.bw = collections.deque(maxlen=120)   # [second, bytes in, bytes out]
@@ -580,12 +969,25 @@ class Stats:
                     del c[k]
 
     def add(self, ev):
+        """Count EV. Returns the response time in seconds for a response whose
+        query was seen, else None."""
         if self.first_ts is None:
             self.first_ts = ev.ts
         self.last_ts = ev.ts if self.last_ts is None else max(self.last_ts, ev.ts)
         self.bytes[ev.proto] += ev.size
         self._tick()
+        lat = None
+        if ev.opcode == 0 and ev.qid is not None:
+            if ev.qr:
+                lat = self.lat.response(ev)
+            else:
+                self.lat.query(ev)
         zone = self.zonemap.zone_of(ev.qname) if ev.opcode == 0 else None
+        self._count(ev, zone)
+        self.abuse.add(ev, zone)
+        return lat
+
+    def _count(self, ev, zone):
         if ev.qr:
             self.total_r += 1
             self.responses[(rcode_name(ev.rcode), ev.proto)] += 1
@@ -668,6 +1070,8 @@ class Stats:
                 "bytes": dict(self.bytes), "seconds": round(self.duration(), 3),
                 "top_clients": self.clients.most_common(10), "top_names": self.names.most_common(10),
                 "bandwidth": self.bandwidth_summary(), "zones_known": len(self.zonemap.zones),
+                "latency": self.lat.summary((self.last_ts or 0) + 1),
+                "abuse": self.abuse.summary(),
                 "top_zones": [{"zone": z, "served": s, "queries": q, "response_bytes": b,
                                "nxdomain": nx, "refused": rf}
                               for z, s, q, b, nx, rf in self.top_zones(5)]}
@@ -706,6 +1110,16 @@ class Stats:
             fmt_bytes(self.wire_total("in")), self.wire_total("in", "packets"),
             fmt_bytes(self.wire_total("out")), self.wire_total("out", "packets"),
             fmt_bytes(self.wire_total()), fmt_bps(peak[2])))
+        ls = self.lat.stats()
+        if ls["answered"] or self.lat.timed_out(now=(self.last_ts or 0) + 1):
+            lines.append("Response times: %d answered, p50 %s, p95 %s, p99 %s, max %s; %d unanswered, "
+                         "%d responses without a query seen" % (
+                             ls["answered"], fmt_ms(ls["p50"]), fmt_ms(ls["p95"]), fmt_ms(ls["p99"]),
+                             fmt_ms(ls["max"]), self.lat.timed_out(now=(self.last_ts or 0) + 1),
+                             self.lat.unmatched))
+        for f in self.abuse.findings() + list(self.abuse.ended):
+            lines.append("Abuse%s: %s %s %s (%s)" % (" (ended)" if "ended" in f else "", f["severity"].upper(),
+                                                     f["kind"], f["who"], f["evidence"]))
         top = self.top_zones(5)
         if top:
             allz = sum(self.zones.values()) or 1
@@ -739,7 +1153,9 @@ class Engine:
         if not isinstance(r, Event):
             self.stats.other(*r)
             return None
-        self.stats.add(r)
+        lat = self.stats.add(r)
+        if lat is not None:
+            r = r._replace(latency=lat)
         if self.keep is not None:
             self.keep.append(r)
         if self.log:
@@ -748,19 +1164,22 @@ class Engine:
 
 
 def tsv(ev):
+    """One log line. The last column (response time in ms) arrived in 0.3.0."""
     return "\t".join(str(x) for x in (
         time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ev.ts)) + ".%03d" % (ev.ts % 1 * 1000),
         ev.proto, "R" if ev.qr else "Q", ev.src, ev.sport, ev.dst, ev.dport,
         OPCODES.get(ev.opcode, ev.opcode), type_name(ev.qtype), ev.qname,
-        rcode_name(ev.rcode) if ev.qr else "-", ev.size, ",".join(ev.flags) or "-"))
+        rcode_name(ev.rcode) if ev.qr else "-", ev.size, ",".join(ev.flags) or "-",
+        "%.3f" % (ev.latency * 1000) if ev.latency is not None else "-"))
 
 
 def dump_line(ev):
     t = time.strftime("%H:%M:%S", time.localtime(ev.ts)) + ".%03d" % (ev.ts % 1 * 1000)
-    return "%s %s %s %s#%d > %s#%d %s %s%s %d%s" % (
+    return "%s %s %s %s#%d > %s#%d %s %s%s %d%s%s" % (
         t, ev.proto, "R" if ev.qr else "Q", ev.src, ev.sport, ev.dst, ev.dport, label(ev),
         ev.qname, (" " + rcode_name(ev.rcode)) if ev.qr else "", ev.size,
-        (" " + ",".join(ev.flags)) if ev.flags else "")
+        (" " + ",".join(ev.flags)) if ev.flags else "",
+        (" " + fmt_ms(ev.latency)) if ev.latency is not None else "")
 
 
 def dump_json(ev):
@@ -768,18 +1187,32 @@ def dump_json(ev):
                        "src": ev.src, "sport": ev.sport, "dst": ev.dst, "dport": ev.dport,
                        "opcode": OPCODES.get(ev.opcode, ev.opcode), "qtype": type_name(ev.qtype),
                        "qname": ev.qname, "rcode": rcode_name(ev.rcode) if ev.qr else None,
-                       "size": ev.size, "flags": list(ev.flags)})
+                       "size": ev.size, "flags": list(ev.flags), "id": ev.qid,
+                       "latency_ms": round(ev.latency * 1000, 3) if ev.latency is not None else None})
 
 
 def run_dump(args, source, engine):
     out = dump_json if args.json else dump_line
     count, deadline = 0, (time.time() + args.seconds) if args.seconds else None
 
+    def alerts():
+        ab = engine.stats.abuse
+        for f in ab.new:            # a finding that just started: one line, as it happens
+            if args.json:
+                print(json.dumps({"alert": {k: (round(v, 3) if isinstance(v, float) else v)
+                                            for k, v in f.items()}}), flush=not args.pcap)
+            else:
+                print("ALERT %s %s %s: %s" % (f["severity"].upper(), f["kind"], f["who"], f["evidence"]),
+                      flush=not args.pcap)
+        del ab.new[:]
+
     def emit(ev):
         nonlocal count
         if ev is not None:
             print(out(ev), flush=not args.pcap)
             count += 1
+        if engine.stats.abuse.new:
+            alerts()
         return args.count and count >= args.count
 
     try:
@@ -797,6 +1230,9 @@ def run_dump(args, source, engine):
                     break
     except (KeyboardInterrupt, Stop):
         pass
+    if engine.stats.last_ts is not None:          # the last partial second counts too
+        engine.stats.abuse.evaluate(engine.stats.last_ts)
+        alerts()
     if args.json:
         print(json.dumps({"summary": engine.stats.summary()}))
     else:
@@ -901,9 +1337,15 @@ class Display:
         right = "%s  %s " % ("replay" if self.static else "up " + fmt_dur(time.time() - self.stats.started),
                              time.strftime("%H:%M:%S"))
         self.put(0, 0, (left + " " * w)[:w - len(right)] + right, self.a["bar"])
+        ab = self.stats.abuse
+        if not self.static and ab.next_eval is not None and time.time() >= ab.next_eval:
+            ab.evaluate(time.time())        # findings end even when the traffic stops
+        alarms = len(ab.findings(include_info=False))
+        if alarms and len(left) + 22 < w - len(right):
+            self.put(0, len(left) + 2, " %d ABUSE: press a " % alarms, self.a["err"] | self.c.A_REVERSE)
         body = h - 2
-        if self.page == "stats":
-            self.draw_stats(1, 0, body, w)
+        if self.page in ("stats", "latency", "abuse"):
+            {"stats": self.draw_stats, "latency": self.draw_latency, "abuse": self.draw_abuse}[self.page](1, 0, body, w)
             self.draw_status(h - 1, w)
             scr.refresh()
             return
@@ -940,10 +1382,13 @@ class Display:
         self.frame(y, x, h, w, title)
         inner, rows = w - 2, h - 3
         flags = inner >= 100
+        resp = inner >= 112                 # a response-time column too
         cw = 19 if inner < 100 else min(46, int(inner * 0.3))   # names need the room on narrow screens
-        nw = inner - (8 + 1 + 4 + 1 + 1 + 1 + cw + 1 + 7 + 1 + 1 + 8 + 1 + 5 + (9 if flags else 0))
-        fmt = "%-8s %-4s %-1s %-" + str(cw) + "s %-7s %-" + str(nw) + "s %-8s %5s" + (" %-8s" if flags else "")
-        head = ("Time", "Prot", "", "Client", "Type", "Name", "Rcode", "Size") + (("Flags",) if flags else ())
+        nw = inner - (8 + 1 + 4 + 1 + 1 + 1 + cw + 1 + 7 + 1 + 1 + 8 + 1 + 5 + (8 if resp else 0) + (9 if flags else 0))
+        fmt = ("%-8s %-4s %-1s %-" + str(cw) + "s %-7s %-" + str(nw) + "s %-8s %5s"
+               + (" %7s" if resp else "") + (" %-8s" if flags else ""))
+        head = (("Time", "Prot", "", "Client", "Type", "Name", "Rcode", "Size") + (("Resp",) if resp else ())
+                + (("Flags",) if flags else ()))
         self.put(y + 1, x + 1, fmt % head, self.a["head"], inner)
         evs = self.visible_events()
         self.scroll = max(0, min(self.scroll, len(evs) - rows))
@@ -955,8 +1400,10 @@ class Display:
                 client = addr if len(addr) <= cw else "~" + addr[-(cw - 1):]
             name = e.qname if len(e.qname) <= nw else e.qname[:nw - 1] + "~"
             rc = rcode_name(e.rcode) if e.qr else ""
-            cells = (time.strftime("%H:%M:%S", time.localtime(e.ts)), e.proto, "R" if e.qr else "Q",
-                     client, label(e)[:7], name, rc, e.size) + ((",".join(e.flags),) if flags else ())
+            cells = ((time.strftime("%H:%M:%S", time.localtime(e.ts)), e.proto, "R" if e.qr else "Q",
+                      client, label(e)[:7], name, rc, e.size)
+                     + ((fmt_ms(e.latency) if e.latency is not None else "",) if resp else ())
+                     + ((",".join(e.flags),) if flags else ()))
             line = fmt % cells
             row = y + 2 + i
             self.put(row, x + 1, line, self.a["resp"] if e.qr else self.a["body"], inner)
@@ -1006,6 +1453,8 @@ class Display:
         lines.append(("", "", None))
         for win in (1, 10, 60):
             lines.append(("q/s %ds" % win, "%.1f" % st.rate(win, now), None))
+        p95 = st.lat.stats(window=60, now=now)["p95"]
+        lines.append(("resp p95 60s", fmt_ms(p95) if p95 is not None else "-", None))
         alln = sum(st.proto_totals())
         lines.append(("TCP conns", fmt_count(sum(st.tcp_conns.values())), None))
         lines.append(("DNSSEC OK", "%d%%" % (100 * st.do // alln) if alln else "-", None))
@@ -1105,17 +1554,136 @@ class Display:
         for i, (text, attr) in enumerate(lines[:room]):
             self.put(y + 2 + i, x + 1, text, attr, inner)
 
+    # -- response-time page
+    def draw_latency(self, y, x, h, w):
+        st, now, lat = self.stats, self.now(), self.stats.lat
+        th = min(10, h - 8)
+        self.frame(y, x, th, w, "Response times (query to response, at this capture point)")
+        inner = w - 2
+        fmt = "%-11s" + "%9s%9s%9s%9s%9s%9s%9s"
+        self.put(y + 1, x + 1, fmt % ("", "Answered", "No resp", "p50", "p95", "p99", "Max", "Mean"),
+                 self.a["head"], inner)
+        rows = []
+        for p in PROTOS + (None,):
+            s = lat.stats(p)
+            rows.append((p or "All", s, lat.timed_out(p, now)))
+        for label_, win in (("Last 60s", 60), ("Last 10s", 10)):
+            rows.append((label_, lat.stats(window=win, now=now), None))
+        for i, (name, s, nr) in enumerate(rows[:th - 3]):
+            vals = (fmt_count(s["answered"]) if s["answered"] else ".",
+                    ("." if not nr else fmt_count(nr)) if nr is not None else "",
+                    fmt_ms(s["p50"]), fmt_ms(s["p95"]), fmt_ms(s["p99"]),
+                    fmt_ms(s["max"]) if s["max"] is not None else "", fmt_ms(s["mean"]) if s["mean"] is not None else "")
+            attr = self.a["head"] if name == "All" else self.a["body"] if s["answered"] or nr else self.a["resp"]
+            self.put(y + 2 + i, x + 1, fmt % ((name,) + vals), attr, inner)
+        by, bh = y + th, h - th
+        lw = max(36, min(w // 2, 52))
+        self.draw_distribution(by, x, bh, lw, lat.histogram())
+        self.draw_slowest(by, x + lw, bh, w - lw, lat)
+
+    def draw_distribution(self, y, x, h, w, hist):
+        self.frame(y, x, h, w, "Distribution since start")
+        inner = w - 2
+        bands = self.stats.lat.bands(hist)
+        total = sum(hist) or 1
+        barw = max(5, inner - 11 - 8)
+        top = max(c for _l, c in bands) or 1
+        for i, (name, c) in enumerate(bands[:h - 2]):
+            n = int(round(barw * c / float(top)))
+            self.put(y + 1 + i, x + 1, "%-10s " % name, self.a["body"], inner)
+            if n:
+                self.put(y + 1 + i, x + 12, "#" * n, self.a["ok"] if i < 5 else self.a["warn"] if i < 7 else self.a["err"],
+                         barw)
+            self.put(y + 1 + i, x + 1 + inner - 8, "%7s" % ("%.1f%%" % (100.0 * c / total) if c else "."),
+                     self.a["body"], 8)
+
+    def draw_slowest(self, y, x, h, w, lat):
+        self.frame(y, x, h, w, "Slowest responses")
+        inner, room = w - 2, h - 2
+        wide = inner >= 60
+        rows = sorted(lat.slowest, reverse=True)[:room]
+        if not rows:
+            self.put(y + 1, x + 1, "  no answered queries yet", self.a["resp"], inner)
+            return
+        cw = min(24, max(len(r[3]) for r in rows)) if wide else 0     # one client width for every row
+        for i, (sec, ts, p, client, qtype, qname, rc) in enumerate(rows):
+            left = "%7s %-4s %-6s " % (fmt_ms(sec), p, qtype[:6])
+            if len(client) > cw:
+                client = "~" + client[-(cw - 1):]
+            right = (" %-8s %*s" % (rc[:8], cw, client)) if wide else ""
+            nw = max(8, inner - len(left) - len(right))
+            name = qname if len(qname) <= nw else qname[:nw - 1] + "~"
+            self.put(y + 1 + i, x + 1, left + name.ljust(nw) + right, self.a["body"], inner)
+
+    # -- abuse page
+    def draw_abuse(self, y, x, h, w):
+        ab, now = self.stats.abuse, self.now()
+        fs = ab.findings()
+        fh = max(7, h // 2)
+        span = int(ab.lim["window"])
+        self.frame(y, x, fh, w, "Abuse findings (last %ds; thresholds: --abuse)" % span)
+        inner, room = w - 2, fh - 2
+        if not fs:
+            self.put(y + 1, x + 1, "  nothing suspicious right now", self.a["ok"], inner)
+        row = y + 1
+        for f in fs:
+            if row > y + room:
+                break
+            attr = self.a["err"] if f["severity"] == "high" else self.a["warn"] if f["severity"] == "medium" else self.a["resp"]
+            dur = fmt_dur(max(0, now - f["first"]))
+            head = "%-6s %-8s %-*s " % (f["severity"].upper(), f["kind"], min(39, max(15, inner // 3)), f["who"])
+            self.put(row, x + 1, head, attr, inner)
+            self.put(row, x + 1 + len(head), f["evidence"], self.a["body"], max(0, inner - len(head) - len(dur) - 1))
+            self.put(row, x + inner - len(dur), dur, self.a["body"], len(dur) + 1)
+            row += 1
+            if row <= y + room and f["severity"] != "info":
+                self.put(row, x + 3, ab.suggestion(f), self.a["resp"], inner - 2)
+                row += 1
+        by, bh = y + fh, h - fh
+        lw = w // 2
+        self.frame(by, x, bh, lw, "Clients by bytes sent to them (%ds)" % span)
+        iw = lw - 2
+        show_in = iw >= 52                  # narrow: drop the In column, keep the address readable
+        fixed = 7 + (10 if show_in else 0) + 10 + 7
+        cw = max(10, iw - fixed)
+        fmt = "%-*s%7s" + ("%10s" if show_in else "%s") + "%10s%7s"
+        self.put(by + 1, x + 1, fmt % (cw, "Client", "Queries", "In" if show_in else "", "Out", "Out/in"),
+                 self.a["head"], iw)
+        for i, (c, q, b_in, b_out) in enumerate(ab.top_clients(bh - 3)):
+            ratio = "x%.1f" % (b_out / float(b_in)) if b_in else "-"
+            c = c if len(c) <= cw - 1 else "~" + c[-(cw - 2):]
+            self.put(by + 2 + i, x + 1, fmt % (cw, c, fmt_count(q), fmt_bytes(b_in) if show_in else "",
+                                               fmt_bytes(b_out), ratio), self.a["body"], iw)
+        rw = w - lw
+        self.frame(by, x + lw, bh, rw, "Zones by NXDOMAIN (%ds)" % span)
+        iw = rw - 2
+        zw = max(10, iw - 27)
+        self.put(by + 1, x + lw + 1, "%-*s%9s%9s%9s" % (zw, "Zone", "Queries", "NXDOMAIN", "Names"), self.a["head"], iw)
+        for i, (z, q, nx, u) in enumerate(ab.top_nx_zones(now, bh - 3)):
+            z = z if len(z) <= zw - 1 else z[:zw - 2] + "~"
+            self.put(by + 2 + i, x + lw + 1, "%-*s%9s%9s%9s" % (zw, z, fmt_count(q), fmt_count(nx), fmt_count(u)),
+                     self.a["body"], iw)
+
     def draw_status(self, y, w):
         right = "%s queries  %s responses " % (fmt_count(self.stats.total_q), fmt_count(self.stats.total_r))
-        if self.page == "stats":
-            right = "%s total  %s queries " % (fmt_bytes(self.stats.wire_total()), fmt_count(self.stats.total_q))
-            line = (" q Quit  s Monitor  r Reset" + " " * w)[:max(w - 1 - len(right), 0)] + right
+        if self.page != "monitor":
+            if self.page == "stats":
+                right = "%s total  %s queries " % (fmt_bytes(self.stats.wire_total()), fmt_count(self.stats.total_q))
+            keys = " q Quit  m Monitor  s Stats  l Latency  a Abuse  r Reset"
+            if len(keys) + len(right) >= w:
+                keys = " q Quit  m Monitor  s Stats  l Latency  a Abuse"
+            if len(keys) + len(right) >= w:
+                right = ""
+            line = (keys + " " * w)[:max(w - 1 - len(right), 0)] + right
             self.put(y, 0, line, self.a["status"])
             return
-        keys = " q Quit  p Pause  r Reset  t %s  s Stats  / Filter  Up/Down Scroll  End Live" % (
+        keys = " q Quit  p Pause  r Reset  t %s  s Stats  l Latency  a Abuse  / Filter  Up/Down Scroll  End Live" % (
             "Top talkers" if self.view == "types" else "Types")
         if len(keys) + len(right) >= w:
-            keys = " q Quit  p Pause  r Reset  t %s  s Stats  / Filter" % ("Top" if self.view == "types" else "Types")
+            keys = " q Quit  p Pause  r Reset  t %s  s Stats  l Latency  a Abuse  / Filter" % (
+                "Top" if self.view == "types" else "Types")
+        if len(keys) + len(right) >= w:
+            keys = " q Quit  p Pause  t %s  s Stats  l Latency  a Abuse" % ("Top" if self.view == "types" else "Types")
         line = (keys + " " * w)[:max(w - 1 - len(right), 0)] + right
         self.put(y, 0, line, self.a["status"])
 
@@ -1165,8 +1733,9 @@ class Display:
                 self.frozen = []
         elif ch in (ord("t"), ord("T")):
             self.view = "top" if self.view == "types" else "types"
-        elif ch in (ord("s"), ord("S")):
-            self.page = "stats" if self.page == "monitor" else "monitor"
+        elif ch in PAGE_KEYS:
+            want = PAGE_KEYS[ch]
+            self.page = "monitor" if self.page == want else want
         elif ch == ord("/"):
             self.prompt_filter()
         elif ch in (c.KEY_UP, ord("k")):
@@ -1205,6 +1774,8 @@ def run_ui(scr, args, source, engine, where):
         for ts, pkt in source.packets():
             engine.feed(ts, pkt)
         source = None
+        if engine.stats.last_ts is not None:
+            engine.stats.abuse.evaluate(engine.stats.last_ts)
     started, next_draw = time.time(), 0.0
     next_zones = started + 300
     while True:
@@ -1240,7 +1811,8 @@ def run_ui(scr, args, source, engine, where):
 def parse_args(argv):
     p = argparse.ArgumentParser(
         prog="dnstraf", description="Live DNS traffic monitor (iptraf-ng style).",
-        epilog="Keys: q quit, p pause, r reset, t top clients/names, s statistics page, / filter, arrows scroll.")
+        epilog="Keys: q quit, p pause, r reset, t top clients/names, s statistics, l response times, "
+               "a abuse, m monitor, / filter, arrows scroll.")
     p.add_argument("-i", "--interface", help="capture on one interface (default: all, loopback included)")
     p.add_argument("-P", "--port", type=int, default=53, help="DNS port to watch (default 53)")
     p.add_argument("-r", "--pcap", metavar="FILE", help="read a pcap file instead of capturing ('-' = stdin, with --dump)")
@@ -1250,11 +1822,14 @@ def parse_args(argv):
     p.add_argument("-s", "--seconds", type=float, default=0, help="with --dump: stop after N seconds")
     p.add_argument("-l", "--log", metavar="FILE", help="also append every packet to FILE, tab-separated")
     p.add_argument("-f", "--filter", metavar="TEXT", help="start with the live list filtered (as with /)")
+    p.add_argument("-a", "--abuse", metavar="K=V,...", default="",
+                   help="abuse detection thresholds, e.g. qps=100,amplify=20 (keys: %s)"
+                        % ", ".join(sorted(ABUSE_DEFAULTS)))
     p.add_argument("-z", "--zones", metavar="SPEC", default="auto",
                    help="zones served here, for the top-zones table: 'auto' (ask pdnsutil or "
                         "named-checkconf; the default), 'none', a comma list, or @FILE with one per line")
-    p.add_argument("--page", choices=("monitor", "stats"), default="monitor",
-                   help="start on this page (s switches between them)")
+    p.add_argument("--page", choices=sorted(set(PAGE_KEYS.values())), default="monitor",
+                   help="start on this page (m, s and l switch between them)")
     p.add_argument("--interval", type=float, default=0.5, help="screen refresh in seconds (default 0.5)")
     p.add_argument("--snapshot", metavar="FILE", help=argparse.SUPPRESS)       # test aid: save the screen
     p.add_argument("--snapshot-after", type=float, default=3.0, help=argparse.SUPPRESS)
@@ -1282,7 +1857,7 @@ def main(argv=None):
         zones = load_zones(args.zones)
     except OSError as e:
         raise SystemExit("dnstraf: --zones %s: %s" % (args.zones, e.strerror))
-    engine = Engine(Stats(ZoneMap(zones)), args.port, log)
+    engine = Engine(Stats(ZoneMap(zones), parse_abuse(args.abuse)), args.port, log)
     signal.signal(signal.SIGTERM, _stop)
     if args.dump or args.json:
         run_dump(args, source, engine)
@@ -1292,6 +1867,8 @@ def main(argv=None):
         curses.wrapper(run_ui, args, source, engine, where)
     except (KeyboardInterrupt, Stop):
         pass
+    if engine.stats.last_ts is not None:
+        engine.stats.abuse.evaluate(engine.stats.last_ts if args.pcap else time.time())
     if not args.snapshot:
         print(engine.stats.summary_text())
     return 0

@@ -308,6 +308,124 @@ for i in range(120000):          # a scan: every query a new name
 check("a random-name scan keeps names, clients and zones bounded", True,
       max(len(st.names), len(st.zones), len(st.clients)) <= st.CAP + 5000)
 
+# ------------------------------------------------------------ response times
+
+def pcap_ts(frames):
+    """Raw-IP pcap with explicit timestamps: [(seconds, ip packet)]."""
+    out = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 101)
+    for ts, f in frames:
+        sec = int(ts)
+        out += struct.pack("<IIII", sec, int(round((ts - sec) * 1e6)), len(f), len(f)) + f
+    return out
+
+
+T0 = 1765400000.0
+lat_frames = [
+    (T0 + 0.000, U(C4, 41000, S4, 53, query("a.example.com", 1, qid=11))),
+    (T0 + 0.002, U(S4, 53, C4, 41000, response("a.example.com", 1, qid=11, answers=[A_RDATA]))),   # 2 ms
+    (T0 + 0.010, U(C6, 41001, S6, 53, query("b.example.com", 28, qid=12))),
+    (T0 + 0.0105, U(S6, 53, C6, 41001, response("b.example.com", 28, qid=12))),                     # 0.5 ms
+    (T0 + 0.020, T(C4, 41002, S4, 53, query("c.example.com", 16, qid=13))),
+    (T0 + 0.030, T(S4, 53, C4, 41002, response("c.example.com", 16, qid=13))),                      # 10 ms
+    (T0 + 0.040, U(S4, 53, C4, 41003, response("d.example.com", 1, qid=99))),                       # no query seen
+    (T0 + 0.050, U(C4, 41004, S4, 53, query("e.example.com", 1, qid=14))),                          # never answered
+    (T0 + 1.000, U(C4, 41005, S4, 53, query("f.example.com", 1, qid=15))),                          # retransmitted:
+    (T0 + 2.000, U(C4, 41005, S4, 53, query("f.example.com", 1, qid=15))),
+    (T0 + 2.0003, U(S4, 53, C4, 41005, response("f.example.com", 1, qid=15))),                      # 0.3 ms
+    (T0 + 2.010, U(C4, 41006, S4, 53, query("g.example.com", 1, qid=16))),
+    (T0 + 2.011, U(S4, 53, C4, 41006, response("g.example.com", 28, qid=16))),                      # wrong type
+    (T0 + 9.000, U(C4, 41007, S4, 53, query("h.example.com", 1, qid=17))),                          # moves time on
+]
+lp = os.path.join(tmp, "latency.pcap")
+with open(lp, "wb") as f:
+    f.write(pcap_ts(lat_frames))
+rc, ev, s, err = run_tool(lp, "--zones", "none")
+got = [(e["qname"], e["latency_ms"]) for e in ev if e["qr"] == "R"]
+check("response times on each response, exact to the microsecond",
+      [("a.example.com", 2.0), ("b.example.com", 0.5), ("c.example.com", 10.0), ("d.example.com", None),
+       ("f.example.com", 0.3), ("g.example.com", None)],
+      [(n, None if l is None else round(l, 3)) for n, l in got])
+L = s["latency"]
+check("answered, unanswered (timed out) and unmatched counts", (4, 2, 2),
+      (L["answered"], L["unanswered"], L["unmatched_responses"]))
+check("max and mean are exact", (10.0, 3.2), (L["max_ms"], round(L["mean_ms"], 3)))
+check("p50 is within one histogram bucket (12%) above the true median", True, 0.5 <= L["p50_ms"] <= 2.0 * 1.13)
+check("percentiles never exceed the maximum", True, L["p99_ms"] <= L["max_ms"])
+check("by protocol", {"UDP4": 2, "UDP6": 1, "TCP4": 1}, {p: v["answered"] for p, v in L["by_proto"].items() if v["answered"]})
+check("slowest first", ["c.example.com", "a.example.com"], [x["qname"] for x in L["slowest"][:2]])
+p = subprocess.run([sys.executable, TOOL, "--pcap", lp, "--dump", "--zones", "none"], capture_output=True, text=True)
+check("--dump shows the response time on responses", True, p.stdout.splitlines()[1].endswith(" 2.00ms"))
+check("response-time units", ("0.21ms", "12.3ms", "456ms", "1.25s"),
+      (dt.fmt_ms(0.00021), dt.fmt_ms(0.0123), dt.fmt_ms(0.456), dt.fmt_ms(1.25)))
+
+lat = dt.Latency()                  # the pending table can't grow without bound
+lat.MAX_PENDING = 1000
+for i in range(5000):
+    lat.query(dt.Event(T0, "UDP4", C4, 1000 + i, S4, 53, False, 0, 1, "x.example", 0, 30, (), i))
+check("unanswered queries are capped and counted", (1000, 4000), (len(lat.pending), sum(lat.unanswered.values())))
+
+# ------------------------------------------------------------ abuse detection
+
+def scenario():
+    """Two minutes of an authoritative server under several kinds of abuse at once."""
+    fr, t = [], T0 + 100
+    victim, flooder, scanner, normal = "198.51.100.66", "203.0.113.77", "192.0.2.200", "198.51.100.10"
+    for i in range(40):                       # ANY queries "from" a spoofed victim, ~40x amplified
+        q = query("example.com", 255, qid=i)
+        fr += [(t + i * 1.0, U(victim, 5000 + i, S4, 53, q)),
+               (t + i * 1.0 + 0.001, U(S4, 53, victim, 5000 + i, response("example.com", 255, qid=i,
+                                                                          answers=[b"\x00" * 300] * 4)))]
+    for i in range(3600):                     # one address at 60 queries/s for a minute
+        fr += [(t + i / 60.0, U(flooder, 6000 + i % 1000, S4, 53, query("www.example.com", 1, qid=i)))]
+    for i in range(120):                      # random subdomains of a served zone, all NXDOMAIN
+        n = "r%07d.example.com" % (i * 7919)
+        fr += [(t + i * 0.4, U(normal, 7000 + i, S4, 53, query(n, 1, qid=i))),
+               (t + i * 0.4 + 0.001, U(S4, 53, normal, 7000 + i, response(n, 1, rcode=3, qid=i)))]
+    for i in range(30):                       # someone asking for zones we don't serve
+        n = "victim%d.example.org" % i
+        fr += [(t + i, U(scanner, 8000 + i, S4, 53, query(n, 1, qid=i))),
+               (t + i + 0.001, U(S4, 53, scanner, 8000 + i, response(n, 1, rcode=5, aa=False, qid=i)))]
+    for i in range(50):                       # an ordinary resolver, ordinary answers
+        fr += [(t + i, U("198.51.100.11", 9000 + i, S4, 53, query("mail.example.com", 1, qid=i))),
+               (t + i + 0.001, U(S4, 53, "198.51.100.11", 9000 + i, response("mail.example.com", 1, qid=i,
+                                                                             answers=[A_RDATA])))]
+    return sorted(fr, key=lambda f: f[0])
+
+
+ap = os.path.join(tmp, "abuse.pcap")
+with open(ap, "wb") as f:
+    f.write(pcap_ts(scenario()))
+abuse_args = ("--zones", "example.com", "--abuse", "amplify_bytes=20000")
+rc, ev, s, err = run_tool(ap, *abuse_args)
+active = {(f["kind"], f["who"]) for f in s["abuse"]["active"]}
+check("abuse: every kind found, with the right culprit",
+      {("AMPLIFY", "198.51.100.66"), ("ANY", "198.51.100.66"), ("FLOOD", "203.0.113.77"),
+       ("RANDOM", "example.com"), ("SCANNER", "192.0.2.200")}, active)
+check("abuse: the ordinary resolver is not flagged", False, any("198.51.100.11" in w for _k, w in active))
+check("abuse: severities", {"AMPLIFY": "high", "ANY": "medium", "FLOOD": "high", "RANDOM": "high", "SCANNER": "info"},
+      {f["kind"]: f["severity"] for f in s["abuse"]["active"]})
+p = subprocess.run([sys.executable, TOOL, "--pcap", ap, "--json", "--zones", "example.com", "--abuse",
+                    "amplify_bytes=20000"], capture_output=True, text=True)
+alerts = [json.loads(l)["alert"] for l in p.stdout.splitlines() if l.startswith('{"alert"')]
+check("abuse: one alert line per finding, as it starts", 5, len(alerts))
+check("abuse: --abuse thresholds are applied", 20000, s["abuse"]["limits"]["amplify_bytes"])
+s2 = run_tool(ap, "--zones", "example.com")[2]
+check("abuse: with the default 100 KiB floor, the 40-query ANY burst is not amplification", False,
+      any(f["kind"] == "AMPLIFY" for f in s2["abuse"]["active"]))
+p = subprocess.run([sys.executable, TOOL, "--pcap", ap, "--dump", "--abuse", "nope=1"], capture_output=True, text=True)
+check("abuse: an unknown --abuse key is refused", (1, True), (p.returncode, "unknown setting" in p.stderr))
+check("abuse: a flood gets a block rule for the right address family; amplification gets no block", (True, True, True),
+      ("ip6 saddr 2001:db8::66" in dt.Abuse.suggestion({"kind": "FLOOD", "who": "2001:db8::66"}),
+       "ip saddr 203.0.113.7 " in dt.Abuse.suggestion({"kind": "FLOOD", "who": "203.0.113.7"}),
+       "spoofed" in dt.Abuse.suggestion({"kind": "AMPLIFY", "who": "2001:db8::66"})
+       and "nft" not in dt.Abuse.suggestion({"kind": "AMPLIFY", "who": "2001:db8::66"})))
+
+w = dt.Window(10, 1, cap=100)               # running totals age out and the key table is capped
+for i in range(300):
+    w.add(T0 + i * 0.1, "k%d" % i, 0)
+check("abuse window: old seconds age out, keys capped at 100 (+ other)", True,
+      len(w.tot) <= 101 and sum(v[0] for v in w.tot.values()) <= 110)
+
 zf = os.path.join(tmp, "zones.txt")
 with open(zf, "w") as f:
     f.write("# served here\nexample.com\n\nexample.net  extra words ignored\n")
@@ -318,11 +436,12 @@ check("byte and rate units", ("512 B", "1.5 KiB", "2.0 MiB", "999 bit/s", "1.5 k
        dt.fmt_bps(2.5e6)))
 p = subprocess.run([sys.executable, TOOL, "--pcap", raw, "--dump", "--zones", "example.com"],
                    capture_output=True, text=True)
-tail = p.stdout.splitlines()[-2:]
-check("text summary ends with bandwidth and top zones", (True, True),
-      (tail[0].startswith("Bandwidth: in %s (%d packets), out " % (dt.fmt_bytes(want["to_port"]["bytes"]),
-                                                                   want["to_port"]["packets"])),
-       tail[1].startswith("Top zones: example.com 5 (83.3%), *. 1")))
+lines_ = p.stdout.splitlines()
+bw_line = next((l for l in lines_ if l.startswith("Bandwidth: ")), "")
+check("text summary has bandwidth and top zones", (True, True),
+      (bw_line.startswith("Bandwidth: in %s (%d packets), out " % (dt.fmt_bytes(want["to_port"]["bytes"]),
+                                                                    want["to_port"]["packets"])),
+       lines_[-1].startswith("Top zones: example.com 5 (83.3%), *. 1")))
 
 # ------------------------------------------------------------ DNS parser edge cases
 

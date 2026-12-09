@@ -6,6 +6,34 @@ All notable changes to dnstraf. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+### Added
+- **Response times:** every query is paired with its response.
+  - **Response-time page** (`l`, or `--page latency`): p50/p95/p99, maximum
+    and mean per protocol, overall and over the last 60 and 10 seconds; a
+    distribution chart; the ten slowest responses; unanswered queries.
+  - A response-time column in the live list (120+ columns), and a p95 line in
+    the monitor's side panel.
+  - `latency_ms` and `id` on JSON events, the time on `--dump` response lines,
+    a new last column in the `--log` file, and response times in both
+    summaries.
+- **Abuse detection** over a sliding window:
+  - **Findings:** amplification (AMPLIFY), ANY abuse, query floods (FLOOD),
+    random-subdomain attacks on a served zone (RANDOM), and REFUSED scanners
+    (SCANNER, informational).
+  - **Abuse page** (`a`, or `--page abuse`): findings with a suggested action
+    each, top clients by bytes sent to them, and top zones by NXDOMAIN.
+  - The title bar shows how many findings are active, on every page.
+  - `--dump` and `--json` print an alert line when a finding starts; the
+    summaries list them.
+  - `--abuse KEY=VALUE,...` sets the thresholds.
+- `m` returns to the monitor from any page.
+
+### Changed
+- `--page` accepts `latency` and `abuse`.
+- The demo capture has a realistic response-time tail and an attack episode.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
@@ -37,5 +65,6 @@ All notable changes to dnstraf. The format follows
   - `--dump`, `--json`, `--log` and pcap replay;
   - in-kernel classic BPF filter.
 
-[Unreleased]: https://github.com/KevinABauer/dnstraf/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/KevinABauer/dnstraf/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/KevinABauer/dnstraf/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/KevinABauer/dnstraf/releases/tag/v0.2.0

@@ -99,7 +99,9 @@ def exchange(rng, t, frames):
     qid, sport = rng.randrange(65536), rng.randrange(1024, 65536)
     q = query(qid, qname, TYPES[qtype], do, rd)
     r = response(qid, qname, TYPES[qtype], rcode, answers, rdlen, do, rd)
-    rtt = rng.uniform(0.0002, 0.002)
+    roll = rng.random()                       # mostly sub-millisecond, with a realistic tail
+    rtt = (rng.lognormvariate(-8.3, 0.45) if roll < 0.93 else rng.uniform(0.002, 0.02) if roll < 0.99
+           else rng.uniform(0.04, 0.15))
     if qtype in ("DNSKEY", "ANY") or rng.random() < 0.04:     # some go over TCP
         frames += [(t, tcp(client, sport, server, 53, flags=0x02)),
                    (t + 0.0001, tcp(server, 53, client, sport, flags=0x12)),
@@ -111,9 +113,27 @@ def exchange(rng, t, frames):
         frames += [(t, udp(client, sport, server, 53, q)), (t + rtt, udp(server, 53, client, sport, r))]
 
 
+def abuse(rng, start, frames):
+    """From minute two on: ANY queries 'from' a spoofed victim (amplified about
+    30 times) and a random-subdomain attack on example.net."""
+    victim = "203.0.113.99"
+    for i in range(140):
+        t, qid, sport = start + i * 0.45, rng.randrange(65536), rng.randrange(1024, 65536)
+        q = query(qid, "example.com", 255, True, False)
+        r = response(qid, "example.com", 255, 0, 8, 150, True, False)
+        frames += [(t, udp(victim, sport, SERVER4, 53, q)), (t + 0.0004, udp(SERVER4, 53, victim, sport, r))]
+    for i in range(110):
+        t, qid, sport = start + 2 + i * 0.5, rng.randrange(65536), rng.randrange(1024, 65536)
+        name = "%08x.example.net" % rng.randrange(1 << 32)
+        client = rng.choice(CLIENTS4[:6])
+        frames += [(t, udp(client, sport, SERVER4, 53, query(qid, name, 1, False, True))),
+                   (t + 0.0003, udp(SERVER4, 53, client, sport, response(qid, name, 1, 3, 0, 0, False, True)))]
+
+
 def main(path):
     rng = random.Random(53)
     frames, t, end = [], 1765324800.0, 1765324800.0 + 180      # three minutes
+    abuse(random.Random(7), t + 115, frames)
     while t < end:
         busy = 4.0 if 60 <= t - 1765324800.0 < 70 else 1.0     # a ten-second burst
         t += rng.expovariate(9.0 * busy)

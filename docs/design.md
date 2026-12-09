@@ -66,7 +66,71 @@ How dnstraf works, where its limits are, and why it is built the way it is.
     under `co.uk`.
 - **Memory:** the top clients, names and zones are trimmed to the 20,000
   busiest entries once they pass 50,000, so a scan of random names can't
-  grow them without limit.
+  grow them without limit. The per-zone response tables only take new keys
+  while there's room, so forged "responses" can't grow them either.
+
+## Response times
+
+- **Pairing:** a query (opcode QUERY) waits in a table keyed on protocol, both
+  addresses and ports, message ID, type and name. The response with the
+  mirrored key takes it out. A retransmitted query (same key) restarts the
+  clock.
+- **What it measures:** the time between the two packets at the capture point.
+  On a server that's how long the server took to answer (plus the kernel). On
+  a client it's the round trip.
+- **Unanswered and unmatched:** a query unanswered after 5 seconds counts as
+  unanswered. A response whose query wasn't seen (dnstraf started in between,
+  or the query took another path) counts as unmatched. At most 200,000
+  queries wait at once; beyond that the oldest count as unanswered.
+- **Percentiles:**
+  - They come from a log histogram, 20 buckets per decade from 1 µs to 10 s,
+    kept per protocol and per second for the last two minutes.
+  - A percentile reports its bucket's upper edge, so it reads at most about
+    12% high and is capped at the exact maximum.
+  - Counts, minimum, maximum and mean are exact.
+  - Memory doesn't grow with traffic.
+- **Slowest responses:** a heap of the ten slowest since the start (or the
+  last reset).
+
+## Abuse detection
+
+- **Running totals:** per client (the sender of a query, the receiver of a
+  response) and per served zone, over a sliding window (`--abuse window=`,
+  60 s by default).
+  - Each second's additions are kept apart and subtracted again when they
+    age out, so a check costs as much as the number of active keys.
+  - Past 50,000 clients (20,000 zones), new keys fold into one "(other)"
+    bucket.
+- **Unique names:** for the random-subdomain check, each zone remembers up to
+  5,000 recently seen NXDOMAIN names.
+- **The checks,** run once a second (thresholds in `--abuse`):
+  - **AMPLIFY:** the bytes sent to a client are at least `amplify` (15) times
+    what it sent, and at least `amplify_bytes` (100 KiB). Legitimate DNSSEC
+    answers are routinely 5 to 10 times their query, hence the high ratio.
+  - **ANY:** at least `any` (20) ANY queries, and half or more of what that
+    client asked.
+  - **FLOOD:** more than `qps` (50) queries per second on average over the
+    window.
+  - **RANDOM:**
+    - at least `nxdomain` (50) NXDOMAIN answers in one served zone, spread
+      over at least `unique` (30) different names;
+    - there's no share-of-traffic test, because a popular zone under attack
+      still answers most of its queries.
+  - **SCANNER:** at least `refused` (20) REFUSED answers to a client, and 90%
+    or more of everything it got. Informational: it's what internet scanners
+    look like, and REFUSED is already the right answer.
+- **Findings:**
+  - A finding starts when its condition first holds. It ends after a whole
+    quiet window.
+  - New findings are printed as alert lines in `--dump` and `--json`, and the
+    live title bar shows how many high and medium ones are active.
+- **Advice:**
+  - The source address of amplification traffic is usually spoofed: it
+    belongs to the victim. Blocking it hurts the victim, so dnstraf suggests
+    response rate limiting instead (dnsdist, BIND `rate-limit`, Knot `rrl`).
+  - For floods and ANY abuse it suggests an nftables rule, for the right
+    address family.
+  - These are suggestions to review, not something dnstraf applies.
 
 ## Limits
 
@@ -76,6 +140,11 @@ How dnstraf works, where its limits are, and why it is built the way it is.
 - **IPv4 fragments:** later IPv4 fragments are dropped. The first fragment is
   decoded as far as it goes.
 - **TCP:** no stream reassembly (see Decoding).
+- **Response times over TCP** cover the query segment to the response
+  segment, not the handshake.
+- **Abuse checks are heuristics.** Thresholds suit an authoritative server
+  with modest traffic. A large resolver farm (say a public resolver's egress
+  addresses) can pass `qps` legitimately: raise it with `--abuse`.
 - **Capture point:** packets the kernel drops before `AF_PACKET` sees them
   (an XDP program, for example) are invisible to dnstraf.
 
