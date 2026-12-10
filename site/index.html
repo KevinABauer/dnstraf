@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dnstraf: a live DNS traffic monitor for the terminal</title>
+<meta name="description" content="dnstraf is a live DNS traffic monitor for the terminal, in the spirit of iptraf-ng: queries and responses as they happen, query types by protocol, response times and abuse detection. One Python file, MIT licence.">
+<style>
+  :root { --blue: #0000aa; --cyan: #00aaaa; --ink: #1b1d23; --muted: #555b66; --line: #d9dce3; }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); background: #fff; font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--blue); }
+  code, pre, kbd { font-family: ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace; font-size: 0.92em; }
+  header { background: var(--blue); color: #fff; padding: 2.5rem 1.25rem 2rem; }
+  header .wrap, main, footer { max-width: 1200px; margin: 0 auto; }
+  h1 { margin: 0; font: 700 2.6rem/1.1 ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace; color: #ffff55; }
+  .tag { margin: 0.6rem 0 1.4rem; font-size: 1.2rem; color: #e8e8ff; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 0; padding: 0; list-style: none; }
+  .buttons a { display: inline-block; padding: 0.5rem 1rem; border: 1px solid #fff; border-radius: 4px; color: #fff; text-decoration: none; font-weight: 600; }
+  .buttons a.primary { background: #fff; color: var(--blue); }
+  .buttons a:hover, .buttons a:focus { background: var(--cyan); border-color: var(--cyan); color: #fff; }
+  main { padding: 0 1.25rem; }
+  section { margin: 3rem 0; }
+  h2 { font-size: 1.6rem; margin: 0 0 1rem; padding-bottom: 0.3rem; border-bottom: 2px solid var(--line); }
+  h3 { font-size: 1.15rem; margin: 0 0 0.4rem; }
+  figure { margin: 0; }
+  figure img { display: block; width: 100%; height: auto; border: 1px solid #000; border-radius: 4px; background: var(--blue); }
+  figcaption { color: var(--muted); font-size: 0.95rem; margin-top: 0.5rem; }
+  .hero { margin-top: 2rem; }
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1.25rem 2rem; }
+  .features p { margin: 0; }
+  .pages { display: grid; gap: 2.5rem; }
+  pre { background: #10121a; color: #e6e6e6; padding: 1rem 1.2rem; border-radius: 4px; overflow-x: auto; line-height: 1.5; }
+  kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 3px; padding: 0 0.3em; background: #f6f7f9; }
+  table { border-collapse: collapse; }
+  td { padding: 0.2rem 1.2rem 0.2rem 0; vertical-align: top; }
+  footer { border-top: 1px solid var(--line); color: var(--muted); padding: 1.5rem 1.25rem 3rem; font-size: 0.95rem; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <h1>dnstraf</h1>
+    <p class="tag">A live DNS traffic monitor for the terminal, in the spirit of iptraf-ng.</p>
+    <ul class="buttons">
+      <li><a class="primary" href="https://github.com/KevinABauer/dnstraf">Source on GitHub</a></li>
+      <li><a href="https://github.com/KevinABauer/dnstraf/releases/latest">Download the latest release</a></li>
+      <li><a href="https://github.com/KevinABauer/dnstraf#readme">Documentation</a></li>
+      <li><a href="https://github.com/KevinABauer/dnstraf/issues">Issues</a></li>
+    </ul>
+  </div>
+</header>
+
+<main>
+
+  <figure class="hero">
+    <img src="img/monitor.svg" width="1152" height="640"
+         alt="The dnstraf monitor page: a live list of DNS queries and responses, a table of query types by protocol, and response codes with rates.">
+    <figcaption>The monitor page, replaying the demo capture (documentation addresses only).</figcaption>
+  </figure>
+
+  <section id="about">
+    <h2>What it is</h2>
+    <p>Point dnstraf at a DNS server and watch queries and responses as they happen.
+    Beside the live list it keeps running totals: query types by protocol, response codes,
+    bandwidth, response times, the busiest clients, names and zones, and signs of abuse.</p>
+    <p>It's one Python file with no dependencies beyond the standard library.
+    A kernel BPF filter means Python only ever sees DNS packets.</p>
+  </section>
+
+  <section id="features">
+    <h2>Features</h2>
+    <div class="features">
+      <div>
+        <h3>Live list</h3>
+        <p>Time, protocol (UDP or TCP over IPv4 or IPv6), query or response, client, type, name,
+        response code, size, response time and the <code>aa</code> <code>tc</code> <code>rd</code> <code>do</code> flags.</p>
+      </div>
+      <div>
+        <h3>Query types by protocol</h3>
+        <p>A, AAAA and TXT always first, then everything else by volume, with responses by
+        return code, queries per second and the DNSSEC-OK share.</p>
+      </div>
+      <div>
+        <h3>Statistics</h3>
+        <p>Bandwidth in and out of the DNS port, rates over 1, 10 and 60 seconds, the peak second,
+        and the five most requested zones.</p>
+      </div>
+      <div>
+        <h3>Response times</h3>
+        <p>Each query is paired with its response: p50, p95 and p99 per protocol, a distribution
+        and the slowest responses.</p>
+      </div>
+      <div>
+        <h3>Abuse detection</h3>
+        <p>Amplification, ANY abuse, query floods, random-subdomain attacks and REFUSED scanners,
+        each with a suggested action.</p>
+      </div>
+      <div>
+        <h3>Scripting and replay</h3>
+        <p><code>--dump</code> and <code>--json</code> print one line per packet, <code>--log</code>
+        writes them to a file, and <code>--pcap</code> replays a capture.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="pages">
+    <h2>The other pages</h2>
+    <div class="pages">
+      <figure>
+        <img src="img/stats.svg" width="1152" height="640" loading="lazy"
+             alt="The dnstraf statistics page: bandwidth in and out of the DNS port by protocol, rates and peak, and the top requested zones.">
+        <figcaption>Statistics (<kbd>s</kbd>): bandwidth, rates and the most requested zones.</figcaption>
+      </figure>
+      <figure>
+        <img src="img/latency.svg" width="1152" height="640" loading="lazy"
+             alt="The dnstraf response-time page: percentiles per protocol, a distribution chart and the slowest responses.">
+        <figcaption>Response times (<kbd>l</kbd>): percentiles per protocol, the distribution and the slowest answers.</figcaption>
+      </figure>
+      <figure>
+        <img src="img/abuse.svg" width="1152" height="640" loading="lazy"
+             alt="The dnstraf abuse page: amplification, ANY abuse and random-subdomain findings, each with a suggested action.">
+        <figcaption>Abuse (<kbd>a</kbd>): findings with a suggested action for each.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <p>dnstraf runs on Linux with Python 3.8 or later, as root (or with <code>CAP_NET_RAW</code>).
+    Nothing else is needed. Download the latest release and check it:</p>
+<pre><code>curl -LO https://github.com/KevinABauer/dnstraf/releases/latest/download/dnstraf
+curl -LO https://github.com/KevinABauer/dnstraf/releases/latest/download/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+sudo install -m 755 dnstraf /usr/local/sbin/dnstraf
+sudo dnstraf</code></pre>
+    <p>From a clone, <code>sudo make install</code> installs the program and its man page.
+    Package recipes for Arch, Fedora/EPEL and Debian/Ubuntu are in
+    <a href="https://github.com/KevinABauer/dnstraf/tree/master/packaging">packaging/</a>.</p>
+  </section>
+
+  <section id="keys">
+    <h2>Keys</h2>
+    <table>
+      <tr><td><kbd>s</kbd> <kbd>l</kbd> <kbd>a</kbd> <kbd>m</kbd></td><td>statistics, response times, abuse, back to the monitor</td></tr>
+      <tr><td><kbd>t</kbd></td><td>top clients and names</td></tr>
+      <tr><td><kbd>/</kbd></td><td>filter the live list</td></tr>
+      <tr><td><kbd>p</kbd> <kbd>↑</kbd> <kbd>↓</kbd></td><td>pause and scroll</td></tr>
+      <tr><td><kbd>r</kbd> <kbd>q</kbd></td><td>reset the counters, quit</td></tr>
+    </table>
+  </section>
+
+</main>
+
+<footer>
+  dnstraf is free software under the
+  <a href="https://github.com/KevinABauer/dnstraf/blob/master/LICENSE">MIT licence</a>.
+  Source, releases and issues are on <a href="https://github.com/KevinABauer/dnstraf">GitHub</a>;
+  report security problems as described in the
+  <a href="https://github.com/KevinABauer/dnstraf/blob/master/SECURITY.md">security policy</a>.
+</footer>
+
+</body>
+</html>
