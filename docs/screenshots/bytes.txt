@@ -1,0 +1,30 @@
+ dnstraf 0.4.0  DNS traffic on demo.pcap   2 ABUSE: press a                                            replay  01:43:40
+┌─ Bandwidth by query type since start (IP bytes to and from port 53) ─────────────────────────────────────────────────┐
+│Type        Pkts in   Bytes in  Pkts out  Bytes out      Total      %    Avg in   Avg out  Out/in                     │
+│A               575   43.1 KiB       575   72.8 KiB  115.9 KiB   14.7      76 B     129 B    x1.7                     │
+│AAAA            414   31.5 KiB       414   72.4 KiB  103.8 KiB   13.2      77 B     178 B    x2.3                     │
+│TXT             267   21.6 KiB       267  104.0 KiB  125.6 KiB   16.0      82 B     398 B    x4.8                     │
+│ANY             195   13.9 KiB       195  205.3 KiB  219.3 KiB   27.9      73 B    1078 B   x14.7                     │
+│HTTPS           208   15.8 KiB       208   45.6 KiB   61.5 KiB    7.8      77 B     224 B    x2.9                     │
+│PTR             176   14.9 KiB       176   38.0 KiB   52.9 KiB    6.7      86 B     221 B    x2.6                     │
+│MX               75    5.6 KiB        75   13.9 KiB   19.5 KiB    2.5      76 B     189 B    x2.5                     │
+│NS               92    6.1 KiB        92   10.7 KiB   16.8 KiB    2.1      67 B     118 B    x1.8                     │
+│SOA              82    5.6 KiB        82   10.6 KiB   16.2 KiB    2.1      70 B     132 B    x1.9                     │
+│other(3)         88    6.7 KiB        83   20.5 KiB   27.2 KiB    3.5      78 B     252 B    x3.1                     │
+│(no DNS)        480   21.0 KiB       160    7.0 KiB   28.0 KiB    3.6      44 B      44 B    x0.3                     │
+│All            2652  185.9 KiB      2327  600.9 KiB  786.8 KiB  100.0      71 B     264 B    x3.2                     │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Throughput by query type, last 10 s (bit/s); peak = best second ────────────────────────────────────────────────────┐
+│Type           q/s           In          Out        Total         Peak                                                │
+│ANY            1.8   1.0 kbit/s  17.8 kbit/s  18.9 kbit/s  38.2 kbit/s  ############################################# │
+│AAAA           2.6   1.6 kbit/s   3.7 kbit/s   5.4 kbit/s  26.4 kbit/s  #############                                 │
+│A              2.0   1.2 kbit/s   2.3 kbit/s   3.5 kbit/s  26.4 kbit/s  ########                                      │
+│TXT            0.8    528 bit/s   2.6 kbit/s   3.1 kbit/s  41.7 kbit/s  #######                                       │
+│HTTPS          0.8    451 bit/s   1.4 kbit/s   1.9 kbit/s  23.7 kbit/s  #####                                         │
+│DNSKEY         0.3    212 bit/s    763 bit/s    976 bit/s   5.6 kbit/s  ##                                            │
+│SOA            0.4    244 bit/s    500 bit/s    744 bit/s   5.9 kbit/s  ##                                            │
+│CAA            0.3    163 bit/s    528 bit/s    691 bit/s   7.8 kbit/s  ##                                            │
+│PTR            0.2    144 bit/s    371 bit/s    515 bit/s  14.2 kbit/s  #                                             │
+│All            9.8   6.7 kbit/s  30.9 kbit/s  37.6 kbit/s 108.5 kbit/s                                                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q Quit  m Monitor  s Stats  b Bandwidth  l Latency  a Abuse  r Reset  F2 Save           786.8 KiB total  2172 queries

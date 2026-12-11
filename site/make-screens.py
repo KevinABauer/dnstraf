@@ -32,6 +32,7 @@ ROOT = os.path.dirname(HERE)
 PAGES = {
     "monitor": "dnstraf monitor page: live queries and responses, query types by protocol, response codes",
     "stats": "dnstraf statistics page: bandwidth in and out of the DNS port, rates, top requested zones",
+    "bytes": "dnstraf bandwidth-by-type page: IP bytes and throughput in and out for each query type",
     "latency": "dnstraf response-time page: percentiles per protocol, distribution, slowest responses",
     "abuse": "dnstraf abuse page: amplification, ANY abuse and random-subdomain findings with suggested actions",
 }

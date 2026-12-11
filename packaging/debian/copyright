@@ -3,11 +3,11 @@ Upstream-Name: dnstraf
 Source: https://github.com/KevinABauer/dnstraf
 
 Files: *
-Copyright: 2026 The dnstraf authors
+Copyright: 2026 Kevin Bauer <kevin@bauer.jp>
 License: Expat
 
 Files: debian/*
-Copyright: 2026 Kevin Bauer <kev8888@gmail.com>
+Copyright: 2026 Kevin Bauer <kevin@bauer.jp>
 License: Expat
 
 License: Expat

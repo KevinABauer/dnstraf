@@ -3,7 +3,8 @@
 A live DNS traffic monitor for the terminal, in the spirit of iptraf-ng. Point
 it at a DNS server and watch queries and responses as they happen. Beside the
 live list it keeps running totals:
-- query types by protocol, response codes and bandwidth;
+- query types by protocol, response codes and bandwidth, overall and per
+  query type;
 - response times;
 - the busiest clients, names and zones;
 - signs of abuse: amplification, ANY abuse, query floods and random-subdomain
@@ -15,7 +16,7 @@ kernel BPF filter means Python only ever sees DNS packets.
 A replay of the demo capture, with a few table rows trimmed:
 
 ```
- dnstraf 0.3.0  DNS traffic on demo.pcap   3 ABUSE: press a                                        replay  17:29:49
+ dnstraf 0.4.0  DNS traffic on demo.pcap   3 ABUSE: press a                                        replay  17:29:49
 ┌─ Live queries and responses ─────────────────────────────────────────────────────────────────────────────────────┐
 │Time     Prot   Client                             Type    Name                    Rcode     Size    Resp Flags   │
 │00:02:59 UDP4 Q 203.0.113.88#42634                 TXT     _dmarc.example.com                  47                 │
@@ -36,7 +37,7 @@ A replay of the demo capture, with a few table rows trimmed:
 │DNSKEY               .         .        33         7        40    1.8││ DNSSEC OK                              57%│
 │All               1474       533       121        39      2167       ││ NOTIFY                                   5│
 └─────────────────────────────────────────────────────────────────────┘└───────────────────────────────────────────┘
- q Quit  p Pause  r Reset  t Top  s Stats  l Latency  a Abuse  / Filter               2172 queries  2167 responses
+ q Quit  p Pause  r Reset  t Top talkers  s Stats  b Bytes  l Latency  a Abuse  F2 Save  / Filter          2172q 2167r
 ```
 
 The abuse page on the same capture:
@@ -51,7 +52,7 @@ The abuse page on the same capture:
 │  nft add rule inet filter input ip saddr 203.0.113.99 meta l4proto { tcp, udp } th dport 53 drop                 │
 ```
 
-All four pages are in [docs/screenshots](docs/screenshots). They're replays of
+All five pages are in [docs/screenshots](docs/screenshots). They're replays of
 the capture from `tests/make-demo-pcap.py`, which uses documentation addresses
 only.
 
@@ -74,6 +75,15 @@ only.
   - **Top 5 requested zones:** queries, share, response bytes, NXDOMAIN and
     REFUSED counts. With PowerDNS or BIND, dnstraf asks the server which zones
     it serves; otherwise `--zones` tells it.
+- **Bandwidth-by-type page** (`b`):
+  - **Since start:** IP bytes and packets in and out of the DNS port for each
+    query type (NOTIFY and UPDATE by opcode), its share of all traffic, average
+    packet sizes, and bytes out per byte in, which shows which types amplify.
+  - **Right now:** queries per second and bit/s in and out per type over the
+    last 10 seconds, the best second each type has had, and a bar per type.
+  - **Raw:** whole IP packets, headers included. Packets with no DNS question
+    (TCP handshakes, bare ACKs, continuation segments) have their own row, so the
+    rows add up to the port totals.
 - **Response-time page** (`l`):
   - **How it's measured:** each query is paired with its response.
   - **Percentiles:** p50/p95/p99, maximum and mean per protocol, overall and
@@ -92,6 +102,8 @@ only.
     where blocking helps, or response rate limiting where the source is
     probably spoofed.
   - **Visibility:** the title bar flags active findings on every page.
+- **Save the screen** (`F2`, or `w`): whatever page is showing goes to a text
+  file, `dnstraf-PAGE-DATE-TIME.txt`, in the current directory or `--save-dir`.
 - **Filter** the live list (`/`) by name, client, type, protocol or rcode.
   **Pause and scroll** back through the last 5,000 packets.
 - **Text and JSON output** (`--dump`, `--json`) for scripts:
@@ -138,7 +150,8 @@ containers.
 ```sh
 sudo dnstraf                          # all interfaces, loopback included
 sudo dnstraf -i eth0                  # one interface
-sudo dnstraf --page abuse             # start on a page: monitor, stats, latency, abuse
+sudo dnstraf --page abuse             # start on a page: monitor, stats, bytes, latency, abuse
+sudo dnstraf --save-dir /root/shots   # where F2 saves the screen (default: here)
 sudo dnstraf -f example.com           # live list filtered from the start
 sudo dnstraf -P 5353                  # another port
 sudo dnstraf --dump                   # one line per packet, totals on Ctrl-C
@@ -152,7 +165,8 @@ dnstraf -r capture.pcap --zones example.com,example.net
 | Key | Action |
 |---|---|
 | `q` / `x` | quit (the totals are printed to the terminal) |
-| `m` `s` `l` `a` | monitor, statistics, response-time or abuse page (the page's own key goes back to the monitor) |
+| `m` `s` `b` `l` `a` | monitor, statistics, bandwidth-by-type, response-time or abuse page (the page's own key goes back to the monitor) |
+| `F2` / `w` | save the screen to a text file (`--save-dir`, default the current directory) |
 | `t` | lower half of the monitor: query types and responses, or top clients and names |
 | `p` / space | pause or resume the live list (the counters keep running) |
 | `↑` `↓` PgUp PgDn | scroll back (pauses) |
@@ -199,8 +213,8 @@ Details, limits and the design decisions are in [docs/design.md](docs/design.md)
 ## Tests
 
 ```sh
-python3 tests/dnstraf-test.py     # offline, any OS, no root: 101 checks
-sudo tests/dnstraf-live.sh        # on a Linux box with dig: 33 live checks
+python3 tests/dnstraf-test.py     # offline, any OS, no root: 117 checks
+sudo tests/dnstraf-live.sh        # on a Linux box with dig: 37 live checks
 ```
 
 - **Offline suite:** builds packets by hand (UDP/TCP over IPv4/IPv6, VLANs,
@@ -209,10 +223,17 @@ sudo tests/dnstraf-live.sh        # on a Linux box with dig: 33 live checks
   - every decoded field and counter, the bandwidth sums and the zone mapping;
   - response times to the microsecond, and the abuse findings on a crafted
     attack scenario;
+  - bandwidth per query type against sums worked out independently, and
+    saving a screen (never over an existing file or through a symlink);
   - the memory bounds;
   - the BPF program, run through a small interpreter.
 - **Live suite:** captures real `dig` traffic, measures real response times,
-  and drives all four pages on a pseudo-terminal at 80×24 and 120×32.
+  drives all five pages on a pseudo-terminal at 80×24 and 120×32, and presses
+  F2 under two terminal types.
+
+## Author
+
+Kevin Bauer <kevin@bauer.jp>. Home page: <https://dnstraf.org>.
 
 ## License
 

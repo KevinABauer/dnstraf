@@ -1,4 +1,4 @@
-.TH DNSTRAF 8 "2026-12-10" "dnstraf 0.3.0" "System Administration"
+.TH DNSTRAF 8 "2026-12-11" "dnstraf 0.4.0" "System Administration"
 .SH NAME
 dnstraf \- live DNS traffic monitor
 .SH SYNOPSIS
@@ -14,7 +14,9 @@ dnstraf \- live DNS traffic monitor
 .RB [ \-a
 .IR key = value ,...]
 .RB [ \-\-page
-.BR monitor | stats | latency | abuse ]
+.BR monitor | stats | bytes | latency | abuse ]
+.RB [ \-\-save\-dir
+.IR dir ]
 .br
 .B dnstraf
 .BR \-\-dump | \-\-json
@@ -37,6 +39,8 @@ responses, query types by protocol, responses by return code with query rates,
 and the busiest clients and names. Further pages show:
 .IP \(bu 2
 bandwidth to and from the DNS port and the top 5 requested zones;
+.IP \(bu 2
+bandwidth and throughput for each query type;
 .IP \(bu 2
 response times (each query paired with its response);
 .IP \(bu 2
@@ -124,8 +128,13 @@ Abuse detection thresholds. Defaults:
 and
 .BR refused =20.
 .TP
-.BR \-\-page " " monitor | stats | latency | abuse
+.BR \-\-page " " monitor | stats | bytes | latency | abuse
 Start on this page.
+.TP
+.BI \-\-save\-dir " dir"
+Where
+.B F2
+saves the screen (default: the current directory). The directory must exist.
 .TP
 .BI \-\-interval " seconds"
 Screen refresh interval (default 0.5).
@@ -137,8 +146,8 @@ Print the version and exit.
 .BR q ", " x
 Quit. The totals are printed to the terminal.
 .TP
-.BR m ", " s ", " l ", " a
-The monitor, statistics, response-time or abuse page. A page's own key goes
+.BR m ", " s ", " b ", " l ", " a
+The monitor, statistics, bandwidth-by-type, response-time or abuse page. A page's own key goes
 back to the monitor.
 .TP
 .B t
@@ -159,6 +168,15 @@ An empty filter clears it.
 .TP
 .B r
 Reset every counter.
+.TP
+.BR F2 ", " w
+Save the screen as text to
+.IR dnstraf\-page\-YYYYMMDD\-HHMMSS.txt
+in the
+.B \-\-save\-dir
+directory, line-drawing characters included. The status bar shows the file
+name. An existing file is never overwritten, and a symbolic link in its place
+is not followed.
 .SH STATISTICS PAGE
 .B Bandwidth
 counts every UDP or TCP packet to or from the DNS port by its IP length, bare TCP
@@ -171,6 +189,19 @@ maps each query name to the longest served zone that contains it. Other names
 are grouped by their last two labels (three under in\-addr.arpa and ip6.arpa) and
 marked with
 .BR * .
+.SH BANDWIDTH-BY-TYPE PAGE
+Each packet that carries a DNS message counts with its whole IP length under the
+message's query type (NOTIFY and UPDATE under their opcode): "in" is towards the
+DNS port, "out" from it.
+.B Out/in
+is bytes out per byte in, which shows the types that amplify. Packets with no
+DNS question to name (TCP handshakes, bare acknowledgements, continuation
+segments, undecodable packets) are counted as
+.BR "(no DNS)" ,
+so the rows add up to the port totals of the statistics page.
+.PP
+The lower table shows the last 10 complete seconds: queries per second and bit/s
+in and out per type, and the best complete second each type has had.
 .SH RESPONSE-TIME PAGE
 A query waits until the response with the mirrored addresses and ports, the same
 message ID, type and name arrives; a retransmission restarts the clock. The time
@@ -217,10 +248,15 @@ and the response time in milliseconds (or "\-").
 .nf
 sudo dnstraf \-i eth0
 sudo dnstraf \-\-page stats
+sudo dnstraf \-\-page bytes \-\-save\-dir /root
 sudo dnstraf \-\-page abuse \-\-abuse qps=200
 sudo dnstraf \-\-json \-s 60 > dns.json
 tcpdump \-w dns.pcap port 53; dnstraf \-r dns.pcap \-\-zones example.com
 .fi
+.SH AUTHOR
+Kevin Bauer <kevin@bauer.jp>.
+.PP
+Home page: https://dnstraf.org
 .SH SEE ALSO
 .BR iptraf\-ng (8),
 .BR tcpdump (8),

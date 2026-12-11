@@ -1,2 +1,2 @@
-Test-Command: dnstraf --version
-Restrictions: superficial
+Tests: replay
+Depends: @

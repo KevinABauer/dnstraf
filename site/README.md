@@ -1,7 +1,7 @@
 # site/
 
 The project website: one plain HTML page (`index.html`, inline CSS, no
-JavaScript, no external fonts or trackers) and four screenshots in `img/`.
+JavaScript, no external fonts or trackers) and five screenshots in `img/`.
 
 ## Screenshots
 
@@ -15,7 +15,7 @@ Regenerate them after a change to the screens (Linux or macOS; no root, no
 network):
 
 ```
-python3 site/make-screens.py            # writes site/img/{monitor,stats,latency,abuse}.svg
+python3 site/make-screens.py            # writes site/img/{monitor,stats,bytes,latency,abuse}.svg
 ```
 
 ## Preview

@@ -1,30 +1,30 @@
- dnstraf 0.3.0  DNS traffic on demo.pcap   3 ABUSE: press a                                        replay  17:29:49
-┌─ Live queries and responses ─────────────────────────────────────────────────────────────────────────────────────┐
-│Time     Prot   Client                             Type    Name                    Rcode     Size    Resp Flags   │
-│00:02:59 UDP4 Q 203.0.113.88#42634                 TXT     _dmarc.example.com                  47                 │
-│00:02:59 UDP4 R 203.0.113.88#42634                 TXT     _dmarc.example.com      NOERROR    239  0.28ms aa      │
-│00:02:59 UDP4 Q 203.0.113.88#34206                 SOA     test                                33         do      │
-│00:02:59 UDP4 R 203.0.113.88#34206                 SOA     test                    REFUSED     33  0.43ms do      │
-│00:02:59 UDP4 Q 203.0.113.88#15346                 A       mail.example.com                    45         do      │
-│00:02:59 UDP4 R 203.0.113.88#15346                 A       mail.example.com        NOERROR    165  0.21ms aa,do   │
-│00:02:59 UDP6 Q 2001:db8:14::beef#61211            TXT     example.com                         40                 │
-│00:02:59 UDP6 R 2001:db8:14::beef#61211            TXT     example.com             NOERROR    232  0.28ms aa      │
-│00:03:00 UDP4 Q 198.51.100.7#42146                 HTTPS   www.example.com                     44         do      │
-│00:03:00 UDP4 R 198.51.100.7#42146                 HTTPS   www.example.com         NOERROR    356  0.27ms aa,do   │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌─ Query types by protocol ───────────────────────────────────────────┐┌─ Responses ───────────────────────────────┐
-│Type          UDP/IPv4  UDP/IPv6  TCP/IPv4  TCP/IPv6     Total      %││ NOERROR                               1676│
-│A                  435       128         8         4       575   26.5││ NXDOMAIN                               263│
-│AAAA               283       120         9         2       414   19.1││ REFUSED                                228│
-│TXT                167        89         7         4       267   12.3││ SERVFAIL                                 0│
-│HTTPS              137        64         6         1       208    9.6││                                           │
-│ANY                140         .        43        12       195    9.0││ q/s 1s                                 1.0│
-│PTR                120        46         4         6       176    8.1││ q/s 10s                                9.8│
-│NS                  61        25         5         1        92    4.2││ q/s 60s                               12.4│
-│SOA                 59        20         2         1        82    3.8││ resp p95 60s                        0.71ms│
-│MX                  42        30         2         1        75    3.5││ TCP conns                              160│
-│CAA                 30        11         2         .        43    2.0││ DNSSEC OK                              57%│
-│DNSKEY               .         .        33         7        40    1.8││ truncated                                0│
-│All               1474       533       121        39      2167       ││ NOTIFY                                   5│
-└─────────────────────────────────────────────────────────────────────┘└───────────────────────────────────────────┘
- q Quit  p Pause  r Reset  t Top  s Stats  l Latency  a Abuse  / Filter               2172 queries  2167 responses
+ dnstraf 0.4.0  DNS traffic on demo.pcap   2 ABUSE: press a                                            replay  01:43:38
+┌─ Live queries and responses ─────────────────────────────────────────────────────────────────────────────────────────┐
+│Time     Prot   Client                              Type    Name                       Rcode     Size    Resp Flags   │
+│00:02:59 UDP4 Q 203.0.113.88#42634                  TXT     _dmarc.example.com                     47                 │
+│00:02:59 UDP4 R 203.0.113.88#42634                  TXT     _dmarc.example.com         NOERROR    239  0.28ms aa      │
+│00:02:59 UDP4 Q 203.0.113.88#34206                  SOA     test                                   33         do      │
+│00:02:59 UDP4 R 203.0.113.88#34206                  SOA     test                       REFUSED     33  0.43ms do      │
+│00:02:59 UDP4 Q 203.0.113.88#15346                  A       mail.example.com                       45         do      │
+│00:02:59 UDP4 R 203.0.113.88#15346                  A       mail.example.com           NOERROR    165  0.21ms aa,do   │
+│00:02:59 UDP6 Q 2001:db8:14::beef#61211             TXT     example.com                            40                 │
+│00:02:59 UDP6 R 2001:db8:14::beef#61211             TXT     example.com                NOERROR    232  0.28ms aa      │
+│00:03:00 UDP4 Q 198.51.100.7#42146                  HTTPS   www.example.com                        44         do      │
+│00:03:00 UDP4 R 198.51.100.7#42146                  HTTPS   www.example.com            NOERROR    356  0.27ms aa,do   │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Query types by protocol ───────────────────────────────────────────┐┌─ Responses ───────────────────────────────────┐
+│Type          UDP/IPv4  UDP/IPv6  TCP/IPv4  TCP/IPv6     Total      %││ Rcode         UDP4   UDP6   TCP4   TCP6  Total│
+│A                  435       128         8         4       575   26.5││ NOERROR       1133    451     69     23   1676│
+│AAAA               283       120         9         2       414   19.1││ NXDOMAIN       223     35      3      2    263│
+│TXT                167        89         7         4       267   12.3││ REFUSED        118     47     49     14    228│
+│HTTPS              137        64         6         1       208    9.6││ SERVFAIL         .      .      .      .      0│
+│ANY                140         .        43        12       195    9.0││                                               │
+│PTR                120        46         4         6       176    8.1││ q/s 1s                                     1.0│
+│NS                  61        25         5         1        92    4.2││ q/s 10s                                    9.8│
+│SOA                 59        20         2         1        82    3.8││ q/s 60s                                   12.4│
+│MX                  42        30         2         1        75    3.5││ resp p95 60s                            0.71ms│
+│CAA                 30        11         2         .        43    2.0││ TCP conns                                  160│
+│DNSKEY               .         .        33         7        40    1.8││ DNSSEC OK                                  57%│
+│All               1474       533       121        39      2167       ││ truncated                                    0│
+└─────────────────────────────────────────────────────────────────────┘└───────────────────────────────────────────────┘
+ q Quit  p Pause  r Reset  t Top talkers  s Stats  b Bytes  l Latency  a Abuse  F2 Save  / Filter          2172q 2167r

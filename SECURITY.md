@@ -6,7 +6,7 @@ reaching the screen from crafted traffic are all security issues.
 
 ## Supported versions
 
-Only the latest release gets fixes.
+Only the latest release (0.4.x) gets fixes.
 
 ## Reporting a vulnerability
 

@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True      # no __pycache__ next to the tool
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -295,6 +296,91 @@ for ts, d, n in ((100.2, "in", 100), (100.7, "out", 300), (101.5, "in", 50), (10
 check("peak second in bit/s (in, out, both)", (800, 2400, 3200), st.peak(104))
 check("rate over 4 complete seconds", (300.0, 620.0), st.bandwidth(4, 104))
 check("rate over the last complete second only", (800.0, 2400.0), st.bandwidth(1, 101.9))
+
+# ------------------------------------------------------------ bandwidth by type
+
+def expected_by_type(traffic, port=53):
+    """IP bytes and packets per message type, worked out independently: each
+    decoded packet counts whole under its type; the rest under "(no DNS)"."""
+    out, wire = {}, expected_wire([p for p, _ in traffic], port)
+    for p, e in traffic:
+        if not e:
+            continue
+        l4 = p[(p[0] & 0x0F) * 4:] if p[0] >> 4 == 4 else p[40:]
+        d = "in" if struct.unpack("!H", l4[2:4])[0] == port else "out"
+        row = out.setdefault(e[2], {"in_bytes": 0, "out_bytes": 0, "in_packets": 0, "out_packets": 0})
+        row[d + "_bytes"] += len(p)
+        row[d + "_packets"] += 1
+    rest = {"in_bytes": wire["to_port"]["bytes"], "out_bytes": wire["from_port"]["bytes"],
+            "in_packets": wire["to_port"]["packets"], "out_packets": wire["from_port"]["packets"]}
+    for row in out.values():
+        for k in rest:
+            rest[k] -= row[k]
+    out[dt.NO_DNS] = rest
+    return out
+
+
+want_types = expected_by_type(TRAFFIC)
+for desc, path in (("raw IP", raw), ("Ethernet with padding and VLAN", eth)):
+    s = run_tool(path, "--zones", "none")[2]
+    check("bandwidth by type, %s: IP bytes and packets per type, the rest under (no DNS)" % desc,
+          want_types, s["bandwidth"]["by_type"])
+check("bandwidth by type: SYN, SYN-ACK and the continuation segment are the (no DNS) part", (1, 2),
+      (want_types[dt.NO_DNS]["in_packets"], want_types[dt.NO_DNS]["out_packets"]))
+check("bandwidth by type adds up to the port totals", True,
+      sum(r["in_bytes"] + r["out_bytes"] for r in s["bandwidth"]["by_type"].values())
+      == s["bandwidth"]["to_port"]["bytes"] + s["bandwidth"]["from_port"]["bytes"])
+check("bandwidth by type is in the text summary", True,
+      "Bandwidth by type: " in subprocess.run([sys.executable, TOOL, "--pcap", raw, "--dump"],
+                                               capture_output=True, text=True).stdout)
+
+st = dt.Stats()
+for ts, t, d, n in ((100.2, "A", "in", 60), (100.3, "A", "out", 140), (100.9, "TXT", "in", 70),
+                    (101.1, "TXT", "out", 1400), (101.4, "A", "in", 60), (102.5, "TXT", "out", 1400)):
+    st.add_wire(ts, "UDP4", d, n)
+    st.add_type_wire(ts, t, d, n)
+st.add_wire(101.6, "TCP4", "in", 52)        # a bare ACK: port traffic with no message
+rates = {r[0]: r[1:] for r in st.type_rates(2, 102)}       # seconds 100 and 101
+check("type rates over 2 complete seconds: q/s, in and out bit/s, peak second bit/s",
+      {"TXT": (0.5, 280.0, 5600.0, 11200), "A": (1.0, 480.0, 560.0, 1600), dt.NO_DNS: (0.0, 208.0, 0.0, None)},
+      rates)
+check("type rates: busiest type first, (no DNS) last", ["TXT", "A", dt.NO_DNS], [r[0] for r in st.type_rates(2, 102)])
+check("type rates: a type idle in the window is left out", ["TXT"], [r[0] for r in st.type_rates(1, 103)])
+check("type totals: most bytes first", [("TXT", 70, 2800, 1, 2), ("A", 120, 140, 2, 1), (dt.NO_DNS, 52, 0, 1, 0)],
+      st.type_totals())
+st.reset()
+check("r resets the bandwidth by type", ([], []), (st.type_totals(), st.type_rates(10, 200)))
+
+# ------------------------------------------------------------ F2: saving the screen
+
+check("--page bytes is accepted", "bytes", dt.parse_args(["--page", "bytes"]).page)
+check("escape sequences for F2 from xterm, PuTTY/rxvt and the Linux console", ["F2", "F2", "F2", "esc", None],
+      [dt.escape_key(s) for s in ("OQ", "[12~", "[[B", "", "OS")])
+check("escape sequences end at their final byte", [False, False, True, False, False, True, True],
+      [dt.escape_complete(s) for s in ("O", "[1", "[12~", "[[", "[2", "[[B", "[A")])
+sd = tempfile.mkdtemp(prefix="dnstraf-save.")
+p1 = dt.save_text(sd, "stats", "screen one\n", when=1765280000)
+p2 = dt.save_text(sd, "stats", "screen two\n", when=1765280000)
+check("the saved screen is named after the page and the time, and a second save the same second "
+      "gets its own file", (True, True, "screen one\n", "screen two\n"),
+      (os.path.basename(p1).startswith("dnstraf-stats-") and p1.endswith(".txt"), p2.endswith("-2.txt"),
+       open(p1, encoding="utf-8").read(), open(p2, encoding="utf-8").read()))
+victim = os.path.join(sd, "victim")
+with open(victim, "w") as f:
+    f.write("keep me")
+stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(1765280100))
+try:
+    os.symlink(victim, os.path.join(sd, "dnstraf-abuse-%s.txt" % stamp))
+    linked = True
+except (OSError, NotImplementedError):
+    linked = False                      # Windows without the symlink privilege
+if linked:
+    p3 = dt.save_text(sd, "abuse", "screen\n", when=1765280100)
+    check("a symlink where the screen would go is neither followed nor overwritten", ("keep me", True),
+          (open(victim).read(), p3.endswith("-2.txt") and not os.path.islink(p3)))
+p = subprocess.run([sys.executable, TOOL, "--pcap", raw, "--save-dir", os.path.join(sd, "missing")],
+                   capture_output=True, text=True)
+check("--save-dir must be a directory", (1, True), (p.returncode, "is not a directory" in p.stderr))
 
 st = dt.Stats()
 for i in range(120000):          # forged responses, every one a new name, no queries at all

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Replay the demo capture (documentation addresses only) through the installed
+# dnstraf and check that it decodes it: text, JSON and the bandwidth by type.
+set -e
+python3 -I tests/make-demo-pcap.py "$AUTOPKGTEST_TMP/demo.pcap" >/dev/null
+dnstraf --version
+n=$(dnstraf --pcap "$AUTOPKGTEST_TMP/demo.pcap" --json | grep -c '"proto"')
+echo "demo replay: $n DNS events decoded"
+[ "$n" -gt 100 ]
+dnstraf --pcap "$AUTOPKGTEST_TMP/demo.pcap" --dump | grep -q '^Bandwidth by type: '

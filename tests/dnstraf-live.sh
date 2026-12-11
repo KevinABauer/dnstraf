@@ -7,6 +7,8 @@
 #   3. the screen: dnstraf runs on a pseudo-terminal at 80x24 and 120x32 and
 #      saves what it drew; the boxes and counters must be there. The saved
 #      screens are kept in a fresh private directory, printed at the end.
+#   4. F2: pressed on a pseudo-terminal, it saves the screen to --save-dir, also
+#      when the terminal's F2 sequence isn't the one TERM promises.
 # Needs dig; TCP and response checks need something answering on port 53.
 set -uo pipefail
 HERE=$(dirname "$(readlink -f "$0")")
@@ -187,8 +189,8 @@ while IFS= read -r line; do
 done < "$T/check2.txt"
 
 printf '\n# screen\n'
-for shot in 80x24:monitor 120x32:monitor 80x24:stats 120x32:stats 80x24:latency 120x32:latency \
-            80x24:abuse 120x32:abuse; do
+for shot in 80x24:monitor 120x32:monitor 80x24:stats 120x32:stats 80x24:bytes 120x32:bytes \
+            80x24:latency 120x32:latency 80x24:abuse 120x32:abuse; do
   size=${shot%:*} page=${shot#*:}
   python3 -I - "$TOOL" "$T/screen-$size-$page.txt" "${size%x*}" "${size#*x}" "$page" <<'PY' &
 import fcntl, os, pty, struct, sys, termios, time
@@ -229,6 +231,14 @@ PY
       [[ $scr == *"zones served here"* || $scr == *"served zones: --zones"* ]] || missing+=" [zones footer]"
       grep -Eq "Bytes +[0-9.]+ (B|KiB|MiB)" <<<"$scr" || missing+=" [byte totals]"
       grep -Eq "^.{1,2}\*?[a-z0-9.-]+ +[0-9]+ +[0-9.]+ " <<<"$(grep -A6 'Top 5 requested' <<<"$scr")" || missing+=" [a zone row]"
+    elif [[ $page == bytes ]]; then
+      for want in "Bandwidth by query type since start" "Throughput by query type, last 10 s" \
+                  "Bytes in" "Bytes out" "Out/in" "q/s" "Peak" "F2 Save"; do
+        [[ $scr == *"$want"* ]] || missing+=" [$want]"
+      done
+      [[ $scr == *"b Bandwidth"* || $scr == *"b Bytes"* ]] || missing+=" [b key]"
+      for t in A AAAA TXT; do grep -Eq "^.$t +[0-9.]+ +[0-9.]+ (B|KiB)" <<<"$scr" || missing+=" [row $t]"; done
+      grep -Eq "^.All +[0-9.]+ +[0-9.]+ (B|KiB|MiB)" <<<"$scr" || missing+=" [All row]"
     elif [[ $page == latency ]]; then
       for want in "Response times (query to response" "Answered" "No resp" "p95" "Last 60s" \
                   "Distribution since start" "< 1 ms" "Slowest responses" "l Latency"; do
@@ -245,6 +255,51 @@ PY
     cp "$T/screen-$size-$page.txt" "$SHOTS/screen-$size-$page.txt"
   else
     bad "$page page at $size" "dnstraf exited badly or saved nothing"
+  fi
+done
+
+printf '\n# F2 saves the screen\n'
+# xterm-256color: curses knows F2 (\eOQ). linux: its F2 is \e[[B, so \eOQ reaches
+# dnstraf raw, where a lone Q used to quit.
+for term in xterm-256color linux; do
+  dir="$T/saved-$term"
+  mkdir -m 700 "$dir"
+  python3 -I - "$TOOL" "$dir" "$term" <<'PY2'
+import fcntl, os, pty, select, struct, sys, termios, time
+tool, d, term = sys.argv[1:4]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = term
+    os.execv(tool, [tool, "--page", "stats", "--interval", "0.2", "--save-dir", d])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+def pump(sec):
+    end = time.time() + sec
+    while time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                if not os.read(fd, 65536):
+                    return False
+            except OSError:
+                return False
+    return True
+pump(2.5)
+os.write(fd, b"\x1bOQ")
+alive = pump(1.5)
+if alive:
+    os.write(fd, b"q")
+    pump(5)
+_, status = os.waitpid(pid, 0)
+print("alive" if alive else "quit")
+sys.exit(os.waitstatus_to_exitcode(status))
+PY2
+  rc=$?
+  files=("$dir"/dnstraf-stats-*.txt)
+  if [[ $rc -eq 0 && ${#files[@]} -eq 1 && -f ${files[0]} ]] &&
+     grep -q "Bandwidth to and from port 53" "${files[0]}" && grep -q "F2 Save" "${files[0]}"; then
+    ok "F2 with TERM=$term saved the stats page to $(basename "${files[0]}") and kept running"
+    cp "${files[0]}" "$SHOTS/f2-$term.txt"
+  else
+    bad "F2 with TERM=$term" "exit $rc, files: $(ls "$dir" | tr '\n' ' ')"
   fi
 done
 
