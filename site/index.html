@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>dnstraf: a live DNS traffic monitor for the terminal</title>
-<meta name="description" content="dnstraf is a live DNS traffic monitor for the terminal, in the spirit of iptraf-ng: queries and responses as they happen, query types by protocol, response times and abuse detection. One Python file, MIT licence.">
+<meta name="description" content="dnstraf is a live DNS traffic monitor for the terminal, in the spirit of iptraf-ng: queries and responses as they happen, query types by protocol, bandwidth per query type, response times and abuse detection. One Python file, MIT licence.">
 <style>
   :root { --blue: #0000aa; --cyan: #00aaaa; --ink: #1b1d23; --muted: #555b66; --line: #d9dce3; }
   * { box-sizing: border-box; }
@@ -88,6 +88,16 @@
         and the five most requested zones.</p>
       </div>
       <div>
+        <h3>Bandwidth by query type</h3>
+        <p>Raw IP bytes and packets in and out for each query type, bytes out per byte in,
+        and throughput per type over the last 10 seconds with each type's best second.</p>
+      </div>
+      <div>
+        <h3>Save the screen</h3>
+        <p><kbd>F2</kbd> writes whatever page is showing to a text file, ready to paste into a
+        ticket or compare later.</p>
+      </div>
+      <div>
         <h3>Response times</h3>
         <p>Each query is paired with its response: p50, p95 and p99 per protocol, a distribution
         and the slowest responses.</p>
@@ -112,6 +122,11 @@
         <img src="img/stats.svg" width="1152" height="640" loading="lazy"
              alt="The dnstraf statistics page: bandwidth in and out of the DNS port by protocol, rates and peak, and the top requested zones.">
         <figcaption>Statistics (<kbd>s</kbd>): bandwidth, rates and the most requested zones.</figcaption>
+      </figure>
+      <figure>
+        <img src="img/bytes.svg" width="1152" height="640" loading="lazy"
+             alt="The dnstraf bandwidth-by-type page: IP bytes and packets in and out for each query type since start, and throughput per type over the last 10 seconds.">
+        <figcaption>Bandwidth by type (<kbd>b</kbd>): bytes in and out per query type, and what each is using right now.</figcaption>
       </figure>
       <figure>
         <img src="img/latency.svg" width="1152" height="640" loading="lazy"
@@ -143,7 +158,8 @@ sudo dnstraf</code></pre>
   <section id="keys">
     <h2>Keys</h2>
     <table>
-      <tr><td><kbd>s</kbd> <kbd>l</kbd> <kbd>a</kbd> <kbd>m</kbd></td><td>statistics, response times, abuse, back to the monitor</td></tr>
+      <tr><td><kbd>s</kbd> <kbd>b</kbd> <kbd>l</kbd> <kbd>a</kbd> <kbd>m</kbd></td><td>statistics, bandwidth by type, response times, abuse, back to the monitor</td></tr>
+      <tr><td><kbd>F2</kbd></td><td>save the screen to a text file</td></tr>
       <tr><td><kbd>t</kbd></td><td>top clients and names</td></tr>
       <tr><td><kbd>/</kbd></td><td>filter the live list</td></tr>
       <tr><td><kbd>p</kbd> <kbd>↑</kbd> <kbd>↓</kbd></td><td>pause and scroll</td></tr>
@@ -154,7 +170,7 @@ sudo dnstraf</code></pre>
 </main>
 
 <footer>
-  dnstraf is free software under the
+  dnstraf is written by Kevin Bauer &lt;<a href="mailto:kevin@bauer.jp">kevin@bauer.jp</a>&gt; and is free software under the
   <a href="https://github.com/KevinABauer/dnstraf/blob/master/LICENSE">MIT licence</a>.
   Source, releases and issues are on <a href="https://github.com/KevinABauer/dnstraf">GitHub</a>;
   report security problems as described in the

@@ -19,12 +19,15 @@ python3 tests/dnstraf-test.py     # offline: crafted packets, pcaps, the BPF pro
 sudo tests/dnstraf-live.sh        # Linux, root and dig: live capture and the screens
 ```
 
-- **Offline suite:** CI runs it on every push. Add a case for every decoding
+- **Offline suite:** run it before every push (there's no hosted CI: GitHub
+  Actions is turned off for this repository). Add a case for every decoding
   bug you fix: build the packet with the helpers at the top of the file and
   check the decoded event and the counters.
-- **Live suite:** needs a machine you can capture on (33 checks; all four pages at two sizes).
+- **Live suite:** needs a machine you can capture on (37 checks; all five pages at two sizes, and F2).
 - **Screens:** `dnstraf --snapshot FILE --snapshot-after SECONDS` saves the
   screen as text, which is how the live test checks the screens.
+  Regenerate `docs/screenshots/` and `site/img/` after a screen change (see
+  [site/README.md](site/README.md)).
 
 For a capture you can share without leaking anything:
 `python3 tests/make-demo-pcap.py demo.pcap`.

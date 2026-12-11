@@ -1,12 +1,12 @@
 Source: dnstraf
 Section: net
 Priority: optional
-Maintainer: Kevin Bauer <kev8888@gmail.com>
+Maintainer: Kevin Bauer <kevin@bauer.jp>
 Build-Depends: debhelper-compat (= 13),
                dh-sequence-python3,
                python3,
 Standards-Version: 4.7.2
-Homepage: https://github.com/KevinABauer/dnstraf
+Homepage: https://dnstraf.org
 Vcs-Browser: https://github.com/KevinABauer/dnstraf
 Vcs-Git: https://github.com/KevinABauer/dnstraf.git
 Rules-Requires-Root: no
@@ -18,9 +18,10 @@ Depends: ${misc:Depends},
 Description: live DNS traffic monitor in the style of iptraf-ng
  dnstraf shows DNS traffic on a full-screen terminal display in the style of
  iptraf-ng: a live list of queries and responses, query types by protocol
- (UDP and TCP over IPv4 and IPv6), response codes, response times, bandwidth,
- the busiest clients, names and zones, and signs of abuse such as
- amplification, query floods and random-subdomain attacks.
+ (UDP and TCP over IPv4 and IPv6), response codes, response times, bandwidth
+ overall and per query type, the busiest clients, names and zones, and signs
+ of abuse such as amplification, query floods and random-subdomain attacks.
+ Any page can be saved to a text file with one key.
  .
  It captures with a raw packet socket and an in-kernel BPF filter, and can
  also replay pcap files or print packets as text or JSON. It is a single

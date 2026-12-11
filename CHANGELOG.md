@@ -6,11 +6,36 @@ All notable changes to dnstraf. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
 ### Added
+- **Bandwidth-by-type page** (`b`, or `--page bytes`):
+  - since start, for each query type (NOTIFY and UPDATE by opcode): IP bytes
+    and packets in and out of the DNS port, share of all traffic, average
+    packet sizes, and bytes out per byte in;
+  - over the last 10 seconds: queries per second, bit/s in and out, the best
+    second for each type, and a bar per type;
+  - packets with no DNS question (TCP handshakes, bare ACKs, continuation
+    segments) are counted as "(no DNS)", so the rows add up to the port totals.
+  - `by_type` in the JSON summary's `bandwidth`, and a "Bandwidth by type" line
+    in the text summary.
+- **Save the screen** with `F2` (or `w`), on any page: a text file
+  `dnstraf-PAGE-DATE-TIME.txt` in the current directory or `--save-dir DIR`. It
+  never overwrites a file or follows a symlink. The status bar shows the name.
 - Packaging in `packaging/`: an Arch `PKGBUILD` for the AUR, an RPM spec for
   Fedora, EPEL and COPR, and a `debian/` directory for Debian, Ubuntu and PPAs.
   `packaging/test-build.sh` builds, lints, installs and smoke-tests each one in
   a container.
+
+### Changed
+- `--page` accepts `bytes`.
+- F2 works even when TERM doesn't match the terminal. An unrecognised escape
+  sequence is now ignored as a whole, instead of being read as keys (an
+  unrecognised `ESC O Q` used to quit).
+- The status bar fits its key list to the terminal width, shortening labels
+  before dropping any.
+- The home page is <https://dnstraf.org>. The author, in the licence, the man
+  page and the packages, is Kevin Bauer <kevin@bauer.jp>.
 
 ## [0.3.0] - 2026-12-10
 
@@ -71,6 +96,7 @@ All notable changes to dnstraf. The format follows
   - `--dump`, `--json`, `--log` and pcap replay;
   - in-kernel classic BPF filter.
 
-[Unreleased]: https://github.com/KevinABauer/dnstraf/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/KevinABauer/dnstraf/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/KevinABauer/dnstraf/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/KevinABauer/dnstraf/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/KevinABauer/dnstraf/releases/tag/v0.2.0

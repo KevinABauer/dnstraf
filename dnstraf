@@ -11,14 +11,17 @@ socket and an in-kernel BPF filter, and shows on a blue full-screen display:
   * top clients and top names (press t)
   * a statistics page (press s): total bandwidth in and out of the DNS port,
     current and peak rates, and the top 5 requested zones
+  * a bandwidth-by-type page (press b): raw IP bytes and throughput in and
+    out for each query type, since start and over the last 10 seconds
   * a response-time page (press l): query-to-response time percentiles by
     protocol, their distribution and the slowest responses
   * an abuse page (press a): amplification, ANY abuse, query floods, random
     subdomain (NXDOMAIN) attacks and REFUSED scanners, with suggested actions
 
 Keys: q quit, p or space pause, r reset, t top clients/names, s statistics,
-l response times, a abuse, m monitor, / filter the live list, arrows and
-PgUp/PgDn scroll (scrolling pauses), End back to live.
+b bandwidth by type, l response times, a abuse, m monitor, F2 (or w) save the
+screen to a text file, / filter the live list, arrows and PgUp/PgDn scroll
+(scrolling pauses), End back to live.
 
 Needs root (or CAP_NET_RAW) on Linux. Python standard library only.
 
@@ -26,6 +29,8 @@ Other modes:
   --dump          one text line per packet instead of the display; --json for JSON
   --pcap FILE     read a classic pcap file (tcpdump -w) instead of capturing
   --log FILE      also append every packet to FILE as tab-separated values
+
+Home page: https://dnstraf.org  Author: Kevin Bauer <kevin@bauer.jp>  Licence: MIT
 """
 
 import argparse
@@ -43,8 +48,9 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.3.0"
-RELEASED = "2026-12-10"
+VERSION = "0.4.0"
+RELEASED = "2026-12-11"
+HOMEPAGE = "https://dnstraf.org"
 
 QTYPES = {
     1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 13: "HINFO", 15: "MX", 16: "TXT",
@@ -61,9 +67,15 @@ RCODES = {
 OPCODES = {0: "QUERY", 1: "IQUERY", 2: "STATUS", 4: "NOTIFY", 5: "UPDATE", 6: "DSO"}
 PROTOS = ("UDP4", "UDP6", "TCP4", "TCP6")
 PINNED = ("A", "AAAA", "TXT")          # always shown first in the type table
-PAGE_KEYS = {ord(k): page for keys, page in (("mM", "monitor"), ("sS", "stats"), ("lL", "latency"),
-                                              ("aA", "abuse"))
+PAGE_KEYS = {ord(k): page for keys, page in (("mM", "monitor"), ("sS", "stats"), ("bB", "bytes"),
+                                              ("lL", "latency"), ("aA", "abuse"))
              for k in keys}            # pressing a page's key again goes back to the monitor
+
+# F2 as the escape sequences terminals send when curses doesn't know them (a
+# TERM that doesn't match the terminal). Read raw, "\eOQ" would otherwise end
+# as a lone "Q", which quits.
+F2_SEQUENCES = ("OQ", "[12~", "[[B", "[2Q")
+NO_DNS = "(no DNS)"       # bandwidth by type: packets with no DNS question to name
 
 ETH_P_ALL = 0x0003
 SO_ATTACH_FILTER = 26
@@ -908,6 +920,10 @@ class Stats:
         self.undecoded = collections.Counter()    # proto
         self.total_q = self.total_r = self.do = self.tc = 0
         self.ring = collections.deque(maxlen=120)  # [second, queries]
+        self.type_wire = collections.Counter()    # (type, "in"/"out") -> IP bytes
+        self.type_pkts = collections.Counter()    # (type, "in"/"out") -> packets
+        self.type_bw = collections.deque(maxlen=70)   # [second, Counter (type, dir) -> bytes, Counter type -> queries]
+        self.type_peak = collections.Counter()    # type -> best finished second, bytes in + out
         self._adds = 0
 
     def add_wire(self, ts, proto, direction, size):
@@ -923,6 +939,71 @@ class Stats:
                 self._peak(self.bw[-1])
             self.bw.append([sec, 0, 0])
         self.bw[-1][col] += size
+
+    def add_type_wire(self, ts, kind, direction, size):
+        """The IP length of a packet that carried a DNS message, under the
+        message's type (or opcode). A packet carries at most one counted message."""
+        self.type_wire[(kind, direction)] += size
+        self.type_pkts[(kind, direction)] += 1
+        sec = int(ts)
+        if not self.type_bw or self.type_bw[-1][0] != sec:
+            if self.type_bw:
+                self._type_peak(self.type_bw[-1])
+            self.type_bw.append([sec, collections.Counter(), collections.Counter()])
+        e = self.type_bw[-1]
+        e[1][(kind, direction)] += size
+        if direction == "in":
+            e[2][kind] += 1
+
+    def _type_peak(self, entry):
+        per = collections.Counter()
+        for (t, _d), n in entry[1].items():
+            per[t] += n
+        for t, n in per.items():
+            if n > self.type_peak[t]:
+                self.type_peak[t] = n
+
+    def type_totals(self):
+        """[(type, in bytes, out bytes, in packets, out packets)], most bytes first.
+        A last row NO_DNS holds what no message accounts for: TCP handshakes and
+        bare ACKs, continuation segments, undecodable packets."""
+        types = {t for t, _d in self.type_wire}
+        rows = sorted(((t, self.type_wire[(t, "in")], self.type_wire[(t, "out")],
+                        self.type_pkts[(t, "in")], self.type_pkts[(t, "out")]) for t in types),
+                      key=lambda r: (-(r[1] + r[2]), r[0]))
+        rest = (self.wire_total("in") - sum(r[1] for r in rows), self.wire_total("out") - sum(r[2] for r in rows),
+                self.wire_total("in", "packets") - sum(r[3] for r in rows),
+                self.wire_total("out", "packets") - sum(r[4] for r in rows))
+        if any(rest):
+            rows.append((NO_DNS,) + rest)
+        return rows
+
+    def type_rates(self, window, now):
+        """[(type, queries/s, in bit/s, out bit/s, peak bit/s)] over the last WINDOW
+        complete seconds before NOW, busiest first; types idle in the window are
+        left out. NO_DNS is last, from the port totals."""
+        hi = int(now)
+        sel = [e for e in self.type_bw if hi - window <= e[0] < hi]
+        b, q = collections.Counter(), collections.Counter()
+        for e in sel:
+            b.update(e[1])
+            q.update(e[2])
+        peak = collections.Counter(self.type_peak)
+        for e in self.type_bw:
+            if e[0] < hi:
+                per = collections.Counter()
+                for (t, _d), n in e[1].items():
+                    per[t] += n
+                for t, n in per.items():
+                    peak[t] = max(peak[t], n)
+        types = {t for t, _d in b}
+        rows = sorted(((t, q[t] / float(window), b[(t, "in")] * 8.0 / window, b[(t, "out")] * 8.0 / window,
+                        peak[t] * 8) for t in types), key=lambda r: (-(r[2] + r[3]), r[0]))
+        wi, wo = self.bandwidth(window, now)
+        ri, ro = max(0.0, wi - sum(r[2] for r in rows)), max(0.0, wo - sum(r[3] for r in rows))
+        if ri or ro:
+            rows.append((NO_DNS, 0.0, ri, ro, None))
+        return rows
 
     def _peak(self, entry):
         for i, v in enumerate((entry[1], entry[2], entry[1] + entry[2])):
@@ -1085,7 +1166,9 @@ class Stats:
                                  "in_packets": self.packets[(p, "in")], "out_packets": self.packets[(p, "out")]}
                              for p in PROTOS if self.packets[(p, "in")] or self.packets[(p, "out")]},
                 "peak_bps": {"in": peak[0], "out": peak[1], "total": peak[2]},
-                "dns_bytes": dict(self.payload), "largest_response": self.largest}
+                "dns_bytes": dict(self.payload), "largest_response": self.largest,
+                "by_type": {t: {"in_bytes": bi, "out_bytes": bo, "in_packets": pi, "out_packets": po}
+                            for t, bi, bo, pi, po in self.type_totals()}}
 
     def summary_text(self):
         lines = ["dnstraf %s: %d queries and %d responses over %s"
@@ -1110,6 +1193,11 @@ class Stats:
             fmt_bytes(self.wire_total("in")), self.wire_total("in", "packets"),
             fmt_bytes(self.wire_total("out")), self.wire_total("out", "packets"),
             fmt_bytes(self.wire_total()), fmt_bps(peak[2])))
+        bt = self.type_totals()
+        if bt:
+            lines.append("Bandwidth by type: " + ", ".join(
+                "%s %s (in %s, out %s)" % (t, fmt_bytes(bi + bo), fmt_bytes(bi), fmt_bytes(bo))
+                for t, bi, bo, _pi, _po in bt[:8]) + (", ..." if len(bt) > 8 else ""))
         ls = self.lat.stats()
         if ls["answered"] or self.lat.timed_out(now=(self.last_ts or 0) + 1):
             lines.append("Response times: %d answered, p50 %s, p95 %s, p99 %s, max %s; %d unanswered, "
@@ -1153,6 +1241,8 @@ class Engine:
         if not isinstance(r, Event):
             self.stats.other(*r)
             return None
+        if w is not None:
+            self.stats.add_type_wire(ts, label(r), w[1], w[2])
         lat = self.stats.add(r)
         if lat is not None:
             r = r._replace(latency=lat)
@@ -1239,6 +1329,44 @@ def run_dump(args, source, engine):
         print(engine.stats.summary_text())
 
 
+# ------------------------------------------------------------------ saving the screen
+
+def escape_complete(seq):
+    """Whether SEQ, the characters read after an Escape, is a whole sequence:
+    SS3 ("OQ"), or CSI ending in a final byte ("[12~", "[2Q"; "[[B" on a Linux console)."""
+    if len(seq) < 2:
+        return False
+    if seq[0] == "O":
+        return True
+    return seq[0] == "[" and "@" <= seq[-1] <= "~" and seq != "[["
+
+
+def escape_key(seq):
+    """What an escape sequence curses passed through raw stands for: "F2", "esc"
+    for a lone Escape, or None (ignore it rather than read it as keys)."""
+    if not seq:
+        return "esc"
+    return "F2" if seq in F2_SEQUENCES else None
+
+
+def save_text(directory, page, text, when=None):
+    """Write TEXT to a new file dnstraf-PAGE-YYYYMMDD-HHMMSS.txt in DIRECTORY and
+    return its path. Never overwrites and never follows a symlink: dnstraf runs
+    as root, and the directory may be writable by others."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(when if when is not None else time.time()))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    for n in range(1, 100):
+        path = os.path.join(directory, "dnstraf-%s-%s%s.txt" % (page, stamp, "" if n == 1 else "-%d" % n))
+        try:
+            fd = os.open(path, flags, 0o644)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+    raise FileExistsError("too many screens saved this second")
+
+
 # ------------------------------------------------------------------ display
 
 class Display:
@@ -1254,6 +1382,7 @@ class Display:
         self.view = "types"
         self.page = getattr(args, "page", None) or "monitor"
         self.static = bool(args.pcap)
+        self.message = None         # (text, attr, until): shown in place of the key help
         try:
             curses.curs_set(0)
         except curses.error:
@@ -1344,8 +1473,9 @@ class Display:
         if alarms and len(left) + 22 < w - len(right):
             self.put(0, len(left) + 2, " %d ABUSE: press a " % alarms, self.a["err"] | self.c.A_REVERSE)
         body = h - 2
-        if self.page in ("stats", "latency", "abuse"):
-            {"stats": self.draw_stats, "latency": self.draw_latency, "abuse": self.draw_abuse}[self.page](1, 0, body, w)
+        if self.page in ("stats", "bytes", "latency", "abuse"):
+            {"stats": self.draw_stats, "bytes": self.draw_bytes, "latency": self.draw_latency,
+             "abuse": self.draw_abuse}[self.page](1, 0, body, w)
             self.draw_status(h - 1, w)
             scr.refresh()
             return
@@ -1554,6 +1684,79 @@ class Display:
         for i, (text, attr) in enumerate(lines[:room]):
             self.put(y + 2 + i, x + 1, text, attr, inner)
 
+    # -- bandwidth-by-type page
+    def draw_bytes(self, y, x, h, w):
+        th = max(8, min(h - 7, int(h * 0.55)))
+        self.draw_type_totals(y, x, th, w)
+        self.draw_type_rates(y + th, x, h - th, w)
+
+    def draw_type_totals(self, y, x, h, w):
+        st, port = self.stats, self.args.port
+        self.frame(y, x, h, w, "Bandwidth by query type since start (IP bytes to and from port %d)" % port)
+        inner, room = w - 2, h - 3
+        wide = inner >= 97
+        if wide:
+            fmt = "%-10s %8s %10s %9s %10s %10s %6s %9s %9s %7s"
+            head = ("Type", "Pkts in", "Bytes in", "Pkts out", "Bytes out", "Total", "%", "Avg in", "Avg out", "Out/in")
+        else:
+            fmt = "%-9s %8s %10s %8s %10s %10s %6s %7s"
+            head = ("Type", "Pkts in", "Bytes in", "Pkts out", "Bytes out", "Total", "%", "Out/in")
+        self.put(y + 1, x + 1, fmt % head, self.a["head"], inner)
+        rows = st.type_totals()
+        extra = rows[-1:] if rows and rows[-1][0] == NO_DNS else []
+        rows = rows[:len(rows) - len(extra)]
+        have = {r[0]: r for r in rows}                # A, AAAA and TXT first, as on the monitor
+        rows = [have.get(t, (t, 0, 0, 0, 0)) for t in PINNED] + [r for r in rows if r[0] not in PINNED]
+        fit = max(room - 1 - len(extra), 1)           # the All line is always shown
+        if len(rows) > fit:
+            keep, more = rows[:fit - 1], rows[fit - 1:]
+            rows = keep + [("other(%d)" % len(more),) + tuple(sum(r[i] for r in more) for i in range(1, 5))]
+        allb = st.wire_total()
+
+        def line(t, bi, bo, pi, po):
+            ratio = "x%.1f" % (bo / float(bi)) if bi and bo else "-"
+            cells = (t[:10 if wide else 9], fmt_count(pi) if pi else ".", fmt_bytes(bi) if bi else ".",
+                     fmt_count(po) if po else ".", fmt_bytes(bo) if bo else ".",
+                     fmt_bytes(bi + bo) if bi + bo or t == "All" else ".",
+                     "%.1f" % (100.0 * (bi + bo) / allb) if allb and bi + bo else "-")
+            if wide:
+                cells += ("%d B" % (bi // pi) if pi else "-", "%d B" % (bo // po) if po else "-")
+            return fmt % (cells + (ratio,))
+
+        for i, r in enumerate(rows + extra):
+            dim = r[0] == NO_DNS or not (r[1] or r[2])
+            self.put(y + 2 + i, x + 1, line(*r), self.a["resp"] if dim else self.a["body"], inner)
+        tot = (st.wire_total("in"), st.wire_total("out"), st.wire_total("in", "packets"), st.wire_total("out", "packets"))
+        self.put(y + h - 2, x + 1, line("All", *tot), self.a["head"], inner)
+
+    def draw_type_rates(self, y, x, h, w):
+        st, now = self.stats, self.now()
+        win = 10
+        self.frame(y, x, h, w, "Throughput by query type, last %d s (bit/s); peak = best second" % win)
+        inner, room = w - 2, h - 3
+        fmt = "%-9s %8s %12s %12s %12s %12s"
+        fixed = len(fmt % ("", "", "", "", "", ""))
+        barw = inner - fixed - 3
+        self.put(y + 1, x + 1, fmt % ("Type", "q/s", "In", "Out", "Total", "Peak"), self.a["head"], inner)
+        rows = st.type_rates(win, now)
+        bi, bo = st.bandwidth(win, now)
+        self.put(y + h - 2, x + 1, fmt % ("All", "%.1f" % st.rate(win, now), fmt_bps(bi), fmt_bps(bo),
+                                          fmt_bps(bi + bo), fmt_bps(st.peak(now)[2])), self.a["head"], inner)
+        if not rows:
+            self.put(y + 2, x + 1, "  no traffic in the last %d seconds" % win, self.a["resp"], inner)
+            return
+        rows = rows[:max(room - 1, 1)]
+        top = max(r[2] + r[3] for r in rows) or 1.0
+        for i, (t, qps, bi, bo, pk) in enumerate(rows):
+            text = fmt % (t[:9], ("%.1f" % qps) if qps else ".", fmt_bps(bi) if bi else ".", fmt_bps(bo) if bo else ".",
+                          fmt_bps(bi + bo), fmt_bps(pk) if pk else "")
+            row = y + 2 + i
+            self.put(row, x + 1, text, self.a["resp"] if t == NO_DNS else self.a["body"], inner)
+            if barw >= 5:
+                n = int(round(barw * (bi + bo) / top))
+                if n:
+                    self.put(row, x + 1 + fixed + 2, "#" * n, self.a["ok"], barw)
+
     # -- response-time page
     def draw_latency(self, y, x, h, w):
         st, now, lat = self.stats, self.now(), self.stats.lat
@@ -1665,25 +1868,35 @@ class Display:
                      self.a["body"], iw)
 
     def draw_status(self, y, w):
-        right = "%s queries  %s responses " % (fmt_count(self.stats.total_q), fmt_count(self.stats.total_r))
-        if self.page != "monitor":
-            if self.page == "stats":
-                right = "%s total  %s queries " % (fmt_bytes(self.stats.wire_total()), fmt_count(self.stats.total_q))
-            keys = " q Quit  m Monitor  s Stats  l Latency  a Abuse  r Reset"
-            if len(keys) + len(right) >= w:
-                keys = " q Quit  m Monitor  s Stats  l Latency  a Abuse"
-            if len(keys) + len(right) >= w:
-                right = ""
-            line = (keys + " " * w)[:max(w - 1 - len(right), 0)] + right
-            self.put(y, 0, line, self.a["status"])
+        if self.message and time.time() < self.message[2]:
+            self.put(y, 0, (" " + self.message[0] + " " * w)[:max(w - 1, 0)], self.message[1])
             return
-        keys = " q Quit  p Pause  r Reset  t %s  s Stats  l Latency  a Abuse  / Filter  Up/Down Scroll  End Live" % (
-            "Top talkers" if self.view == "types" else "Types")
-        if len(keys) + len(right) >= w:
-            keys = " q Quit  p Pause  r Reset  t %s  s Stats  l Latency  a Abuse  / Filter" % (
-                "Top" if self.view == "types" else "Types")
-        if len(keys) + len(right) >= w:
-            keys = " q Quit  p Pause  t %s  s Stats  l Latency  a Abuse" % ("Top" if self.view == "types" else "Types")
+        self.message = None
+        st = self.stats
+        full = "%s queries  %s responses " % (fmt_count(st.total_q), fmt_count(st.total_r))
+        short = "%sq %sr " % (fmt_count(st.total_q), fmt_count(st.total_r))
+        if self.page != "monitor":
+            if self.page in ("stats", "bytes"):
+                full = "%s total  %s queries " % (fmt_bytes(st.wire_total()), fmt_count(st.total_q))
+            tiers = [" q Quit  m Monitor  s Stats  b Bandwidth  l Latency  a Abuse  r Reset  F2 Save",
+                     " q Quit  m Monitor  s Stats  b Bytes  l Latency  a Abuse  r Reset  F2 Save",
+                     " q Quit  m Monitor  s Stats  b Bytes  l Latency  a Abuse  F2 Save",
+                     " q Quit  m Monitor  s Stats  b Bytes  l Lat  a Abuse  F2 Save"]
+            rights = (full, "")
+        else:
+            t = "Top talkers" if self.view == "types" else "Types"
+            tiers = [" q Quit  p Pause  r Reset  t %s  s Stats  b Bandwidth  l Latency  a Abuse  F2 Save  / Filter  "
+                     "Up/Down Scroll  End Live" % t,
+                     " q Quit  p Pause  r Reset  t %s  s Stats  b Bytes  l Latency  a Abuse  F2 Save  / Filter" % t,
+                     " q Quit  p Pause  t %s  s Stats  b Bytes  l Lat  a Abuse  F2 Save"
+                     % ("Top" if self.view == "types" else "Types")]
+            rights = (full, short, "")
+        keys, right = tiers[-1], ""
+        for k in tiers:
+            fitted = next((r for r in rights if len(k) + len(r) < w), None)
+            if fitted is not None:
+                keys, right = k, fitted
+                break
         line = (keys + " " * w)[:max(w - 1 - len(right), 0)] + right
         self.put(y, 0, line, self.a["status"])
 
@@ -1733,6 +1946,8 @@ class Display:
                 self.frozen = []
         elif ch in (ord("t"), ord("T")):
             self.view = "top" if self.view == "types" else "types"
+        elif ch in (c.KEY_F2, ord("w"), ord("W")):
+            self.save()
         elif ch in PAGE_KEYS:
             want = PAGE_KEYS[ch]
             self.page = "monitor" if self.page == want else want
@@ -1752,19 +1967,34 @@ class Display:
             self.pause(False)
         return None
 
-    def snapshot(self, path):
-        """Save the screen as text, line-drawing characters included (a test aid)."""
+    def screen_text(self):
+        """The screen as text, line-drawing characters included."""
         c = self.c
         acs = {"q": "─", "x": "│", "l": "┌", "k": "┐", "m": "└", "j": "┘"}
         h, w = self.scr.getmaxyx()
+        lines = []
+        for y in range(h):
+            row = []
+            for x in range(w - 1 if y == h - 1 else w):
+                cell = self.scr.inch(y, x)
+                ch = chr(cell & c.A_CHARTEXT)
+                row.append(acs.get(ch, ch) if cell & c.A_ALTCHARSET else ch)
+            lines.append("".join(row).rstrip() + "\n")
+        return "".join(lines)
+
+    def save(self):
+        """F2: save what's on the screen now to a new text file in --save-dir."""
+        try:
+            path = save_text(self.args.save_dir, self.page, self.screen_text())
+            self.message = ("Saved " + path, self.a["status"] | self.c.A_BOLD, time.time() + 4)
+        except OSError as e:
+            self.message = ("Could not save in %s: %s" % (self.args.save_dir, e.strerror or e),
+                            self.a["err"] | self.c.A_REVERSE, time.time() + 6)
+
+    def snapshot(self, path):
+        """Save the screen to PATH (a test aid: --snapshot)."""
         with open(path, "w", encoding="utf-8") as f:
-            for y in range(h):
-                row = []
-                for x in range(w - 1 if y == h - 1 else w):
-                    cell = self.scr.inch(y, x)
-                    ch = chr(cell & c.A_CHARTEXT)
-                    row.append(acs.get(ch, ch) if cell & c.A_ALTCHARSET else ch)
-                f.write("".join(row).rstrip() + "\n")
+            f.write(self.screen_text())
 
 
 def run_ui(scr, args, source, engine, where):
@@ -1801,6 +2031,17 @@ def run_ui(scr, args, source, engine, where):
             ch = scr.getch()
             if ch == -1:
                 break
+            if ch == 27:                 # an escape sequence curses didn't recognise, or Escape itself
+                seq = ""
+                while len(seq) < 8 and not escape_complete(seq):
+                    nxt = scr.getch()
+                    if nxt == -1:
+                        break
+                    seq += chr(nxt) if 0 <= nxt < 256 else "?"
+                what = escape_key(seq)
+                ch = disp.c.KEY_F2 if what == "F2" else 27 if what == "esc" else None
+                if ch is None:
+                    continue
             if disp.key(ch) == "quit":
                 return
             next_draw = 0.0
@@ -1811,8 +2052,9 @@ def run_ui(scr, args, source, engine, where):
 def parse_args(argv):
     p = argparse.ArgumentParser(
         prog="dnstraf", description="Live DNS traffic monitor (iptraf-ng style).",
-        epilog="Keys: q quit, p pause, r reset, t top clients/names, s statistics, l response times, "
-               "a abuse, m monitor, / filter, arrows scroll.")
+        epilog="Keys: q quit, p pause, r reset, t top clients/names, s statistics, b bandwidth by type, "
+               "l response times, a abuse, m monitor, F2 or w save the screen, / filter, arrows scroll. "
+               "Home page: %s" % HOMEPAGE)
     p.add_argument("-i", "--interface", help="capture on one interface (default: all, loopback included)")
     p.add_argument("-P", "--port", type=int, default=53, help="DNS port to watch (default 53)")
     p.add_argument("-r", "--pcap", metavar="FILE", help="read a pcap file instead of capturing ('-' = stdin, with --dump)")
@@ -1829,7 +2071,9 @@ def parse_args(argv):
                    help="zones served here, for the top-zones table: 'auto' (ask pdnsutil or "
                         "named-checkconf; the default), 'none', a comma list, or @FILE with one per line")
     p.add_argument("--page", choices=sorted(set(PAGE_KEYS.values())), default="monitor",
-                   help="start on this page (m, s and l switch between them)")
+                   help="start on this page (m, s, b, l and a switch between them)")
+    p.add_argument("--save-dir", metavar="DIR", default=".",
+                   help="where F2 saves the screen, as dnstraf-PAGE-DATE-TIME.txt (default: the current directory)")
     p.add_argument("--interval", type=float, default=0.5, help="screen refresh in seconds (default 0.5)")
     p.add_argument("--snapshot", metavar="FILE", help=argparse.SUPPRESS)       # test aid: save the screen
     p.add_argument("--snapshot-after", type=float, default=3.0, help=argparse.SUPPRESS)
@@ -1841,6 +2085,8 @@ def main(argv=None):
     args = parse_args(argv)
     if not 1 <= args.port <= 65535:
         raise SystemExit("dnstraf: --port must be 1-65535")
+    if not (args.dump or args.json) and not os.path.isdir(args.save_dir):
+        raise SystemExit("dnstraf: --save-dir %s is not a directory" % args.save_dir)
     if args.pcap == "-" and not (args.dump or args.json):
         raise SystemExit("dnstraf: reading a pcap from stdin works only with --dump or --json")
     if args.pcap:

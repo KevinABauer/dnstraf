@@ -55,6 +55,19 @@ How dnstraf works, where its limits are, and why it is built the way it is.
   - "In" means towards the DNS port, which on a server is what clients send.
   - "Out" means from the port.
   - The peak is the best complete second since the start (or the last reset).
+- **Bandwidth by type:** `Engine.feed()` has both the packet's IP length and
+  its decoded message, so the whole IP length counts under the message's type
+  (or opcode). A packet carries at most one counted message (TCP: the first one
+  in the segment), so nothing is counted twice.
+  - What no message accounts for (handshakes, bare ACKs, continuation
+    segments, undecodable packets) is the port total minus the typed rows,
+    shown as "(no DNS)". The rows always add up to the statistics page.
+  - "Raw" means headers included: a 40-byte A query is a 68-byte IPv4 packet.
+    That's what a link and a rate limit see.
+  - Per-second buckets keep 70 seconds per type, for the 10-second rates and
+    the peak second. The number of types is bounded by the 16-bit type field.
+  - A, AAAA and TXT are pinned to the top of the totals, as on the monitor; the
+    rest sort by bytes. The 10-second table sorts by throughput only.
 - **Zones:**
   - A query name maps to the longest served zone that contains it.
   - The served zones come from `--zones`. By default (`auto`) dnstraf asks
@@ -156,6 +169,19 @@ How dnstraf works, where its limits are, and why it is built the way it is.
   filter hands it nothing but DNS.
 - **One file.** Installing, auditing and copying it to a server are all
   trivial.
+- **F2 saves the screen as text.** Text, not an image: a terminal has no pixels
+  to grab, text can be pasted into a ticket or diffed, and it needs nothing
+  outside the standard library. `w` does the same for terminals that keep F2.
+  - dnstraf runs as root, and the save directory may be writable by others,
+    so the file is opened with `O_CREAT | O_EXCL | O_NOFOLLOW`: never over an
+    existing file, never through a symlink. A second save in the same second
+    gets `-2`, `-3`... The directory must exist (checked at start).
+  - **Escape sequences:** when TERM doesn't match the terminal, curses passes an
+    F-key through raw. F2 from an xterm-like terminal is `ESC O Q`, and read as
+    keys the `Q` would quit. dnstraf reads the rest of any sequence after a raw
+    `ESC`, maps the usual F2 forms (`ESC O Q`, `ESC [ 1 2 ~`, `ESC [ [ B`) to F2
+    and drops anything else. The live test presses F2 with TERM=linux to cover
+    it.
 - **`--snapshot` (hidden option):** saves the screen as text, for the tests
   and for documentation. `curses.instr()` returns line-drawing cells as `q`,
   `x`, `l`, `k`…, so the snapshot reads each cell with `inch()` and maps

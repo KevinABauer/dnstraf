@@ -1,30 +1,30 @@
- dnstraf 0.3.0  DNS traffic on demo.pcap   3 ABUSE: press a                                        replay  17:29:51
-┌─ Bandwidth to and from port 53 (IP bytes) ───────────────────────────────────────────────────────────────────────┐
-│                    In (to :53)   Out (from :53)            Total                                                 │
-│Bytes                 185.9 KiB        600.9 KiB        786.8 KiB                                                 │
-│Packets                    2652             2327             4979                                                 │
-│Rate 1s               576 bit/s       3.1 kbit/s       3.6 kbit/s                                                 │
-│Rate 10s             6.7 kbit/s      30.9 kbit/s      37.6 kbit/s                                                 │
-│Rate 60s             8.3 kbit/s      40.1 kbit/s      48.4 kbit/s                                                 │
-│Peak second         32.2 kbit/s      77.5 kbit/s     108.5 kbit/s                                                 │
-│                                                                                                                  │
-│Avg DNS msg                43 B            246 B                                                                  │
-│Largest resp                             1.4 KiB                                                                  │
-│                                                                                                                  │
-│UDP4                  103.4 KiB        445.0 KiB        548.4 KiB                                                 │
-│UDP6                   47.7 KiB        118.4 KiB        166.1 KiB                                                 │
-│TCP4                   24.0 KiB         27.0 KiB         51.0 KiB                                                 │
-│TCP6                   10.9 KiB         10.4 KiB         21.3 KiB                                                 │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌─ Top 5 requested zones ──────────────────────────────────────────────────────────────────────────────────────────┐
-│Zone                                                                   Queries      % Resp bytes NXDOMAIN  REFUSED│
-│example.com                                                               1275   58.8  419.5 KiB       78        .│
-│example.net                                                                488   22.5   61.9 KiB      185        .│
-│2.0.192.in-addr.arpa                                                       176    8.1   32.1 KiB        .        .│
-│*example.org                                                                55    2.5    2.1 KiB        .       55│
-│*.                                                                          52    2.4    1.4 KiB        .       52│
-│3 other zones                                                              121    5.6                             │
-│  * not served here;  3 zones served here                                                                         │
-│                                                                                                                  │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- q Quit  m Monitor  s Stats  l Latency  a Abuse  r Reset                             786.8 KiB total  2172 queries
+ dnstraf 0.4.0  DNS traffic on demo.pcap   2 ABUSE: press a                                            replay  01:43:39
+┌─ Bandwidth to and from port 53 (IP bytes) ───────────────────────────────────────────────────────────────────────────┐
+│                    In (to :53)   Out (from :53)            Total                                                     │
+│Bytes                 185.9 KiB        600.9 KiB        786.8 KiB                                                     │
+│Packets                    2652             2327             4979                                                     │
+│Rate 1s               576 bit/s       3.1 kbit/s       3.6 kbit/s                                                     │
+│Rate 10s             6.7 kbit/s      30.9 kbit/s      37.6 kbit/s                                                     │
+│Rate 60s             8.3 kbit/s      40.1 kbit/s      48.4 kbit/s                                                     │
+│Peak second         32.2 kbit/s      77.5 kbit/s     108.5 kbit/s                                                     │
+│                                                                                                                      │
+│Avg DNS msg                43 B            246 B                                                                      │
+│Largest resp                             1.4 KiB                                                                      │
+│                                                                                                                      │
+│UDP4                  103.4 KiB        445.0 KiB        548.4 KiB                                                     │
+│UDP6                   47.7 KiB        118.4 KiB        166.1 KiB                                                     │
+│TCP4                   24.0 KiB         27.0 KiB         51.0 KiB                                                     │
+│TCP6                   10.9 KiB         10.4 KiB         21.3 KiB                                                     │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Top 5 requested zones ──────────────────────────────────────────────────────────────────────────────────────────────┐
+│Zone                                                                       Queries      % Resp bytes NXDOMAIN  REFUSED│
+│*example.com                                                                  1275   58.8  419.5 KiB       78        .│
+│*example.net                                                                   488   22.5   61.9 KiB      185        .│
+│*192.in-addr.arpa                                                              176    8.1   32.1 KiB        .        .│
+│*example.org                                                                    55    2.5    2.1 KiB        .       55│
+│*.                                                                              52    2.4    1.4 KiB        .       52│
+│3 other zones                                                                  121    5.6                             │
+│  * not served here;  12 zones served here                                                                            │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q Quit  m Monitor  s Stats  b Bandwidth  l Latency  a Abuse  r Reset  F2 Save           786.8 KiB total  2172 queries

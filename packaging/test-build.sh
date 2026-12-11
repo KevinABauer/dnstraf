@@ -76,7 +76,12 @@ echo "--- lintian"; lintian -I --pedantic --profile debian *.changes | tee /out/
 echo "--- uscan"; (cd dnstraf-$V && uscan --report-status --no-download 2>&1 | tail -3)
 echo "--- files"; dpkg -c dnstraf_*_all.deb | awk "{print \$6}" | grep -v "/$"
 apt-get install -y -qq ./dnstraf_*_all.deb >/dev/null
-bash -c "$SMOKE"'
+bash -c "$SMOKE"
+echo "--- autopkgtest"
+apt-get install -y -qq --no-install-recommends autopkgtest >/dev/null
+cd /b && autopkgtest ./dnstraf_*_all.deb ./dnstraf-$V -- null > /out/debian-autopkgtest.log 2>&1 ||
+  { tail -30 /out/debian-autopkgtest.log; exit 1; }
+grep -E "^(replay|demo replay)" /out/debian-autopkgtest.log'
 }
 
 build_rpm() { # IMAGE LABEL
