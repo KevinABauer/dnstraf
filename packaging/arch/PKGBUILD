@@ -8,7 +8,7 @@ url='https://dnstraf.org'
 license=('MIT')
 depends=('python')
 source=("https://github.com/KevinABauer/dnstraf/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')   # set from the release's SHA256SUMS once v$pkgver is published
+sha256sums=('2b4fd4de9eaa0057e8d884d971fc3050f282722b51e93677179ca187473bf712')
 
 check() {
   cd "$pkgname-$pkgver"
