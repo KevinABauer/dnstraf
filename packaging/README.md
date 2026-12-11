@@ -1,5 +1,8 @@
 # Packaging dnstraf
 
+**To submit the current release, follow [SUBMIT.md](SUBMIT.md):** filled-in
+forms and commands for the AUR, COPR, Fedora, Debian and Ubuntu.
+
 Ready-made packaging for the three big families, built from the release tarball
 (`dnstraf-X.Y.Z.tar.gz` on the GitHub release, not GitHub's auto-generated
 archive, so the checksum is ours):
@@ -19,8 +22,8 @@ Every package:
 ## Test-build all of them
 
 ```
-packaging/test-build.sh dnstraf-0.3.0.tar.gz            # arch debian fedora el10
-packaging/test-build.sh dnstraf-0.3.0.tar.gz debian     # just one
+packaging/test-build.sh dnstraf-0.4.0.tar.gz            # arch debian fedora el10
+packaging/test-build.sh dnstraf-0.4.0.tar.gz debian     # just one
 ```
 
 The script uses podman (or `PODMAN=docker`), with a fresh container per
@@ -28,16 +31,17 @@ distribution and memory capped. For each one it:
 1. builds the package;
 2. runs the linter (namcap, lintian or rpmlint);
 3. installs the package;
-4. smoke-tests it by replaying the demo capture through the installed `dnstraf`.
+4. smoke-tests it by replaying the demo capture through the installed `dnstraf`
+   (Debian: also runs the package's autopkgtest).
 
 Packages and logs land in `./packaging-out/`.
 
-Result for 0.3.0 (2026-12-10): all four built and installed, 101 tests passed in
-each build, and the demo replay decoded 4,340 events every time. The lint
-output is expected:
+Result for 0.4.0 (2026-12-11, on Arch, Debian trixie, Fedora 45 and AlmaLinux
+10): all four built and installed, 117 tests passed in each build, the demo
+replay decoded 4,340 events every time, and the Debian autopkgtest passed. The
+lint output is expected:
 - **namcap:** a known false positive about `python3`.
-- **lintian:** `initial-upload-closes-no-bugs` (add the ITP bug number) and a
-  note about the superficial autopkgtest.
+- **lintian:** only `initial-upload-closes-no-bugs` (add the ITP bug number).
 - **rpmlint:** spelling "errors" for *iptraf*, *ng* and *pcap*, which are just
   words missing from its dictionary.
 
@@ -53,12 +57,9 @@ output is expected:
 ## Arch: AUR (self-service, same day)
 
 1. Create an account on https://aur.archlinux.org and add your SSH key.
-2. Publish:
-   ```
-   git clone ssh://aur@aur.archlinux.org/dnstraf.git aur-dnstraf
-   cp packaging/arch/PKGBUILD packaging/arch/.SRCINFO aur-dnstraf/
-   cd aur-dnstraf && git add PKGBUILD .SRCINFO && git commit -m "dnstraf 0.3.0" && git push
-   ```
+2. Publish with `packaging/arch/aur-publish.sh`. It checks the checksum
+   against the published release, then clones the AUR repository, commits
+   `PKGBUILD` and `.SRCINFO` and pushes.
 3. Users install it with an AUR helper: `yay -S dnstraf`.
 
 A move into Arch's official `[extra]` repo needs an Arch Package Maintainer to
@@ -101,7 +102,7 @@ adopt it, usually after it gains votes in the AUR.
 1. File an **ITP** bug: `reportbug wnpp`, choose "ITP". Then add
    `(Closes: #NNNNNN)` to the first `debian/changelog` entry.
 2. Build the source package: put `debian/` into the unpacked tarball, rename
-   the tarball to `dnstraf_0.3.0.orig.tar.gz`, then `dpkg-buildpackage -S`.
+   the tarball to `dnstraf_0.4.0.orig.tar.gz`, then `dpkg-buildpackage -S`.
 3. Upload it to https://mentors.debian.net.
 4. File an **RFS** (request for sponsorship) bug against `sponsorship-requests`.
 5. Once a Debian Developer uploads it, it goes through the NEW queue to
@@ -110,7 +111,7 @@ adopt it, usually after it gains votes in the AUR.
 
 **Ubuntu PPA (self-service, same day):**
 1. Create a Launchpad account with a GPG key.
-2. In `debian/changelog` use the version `0.3.0-1~ppa1` and the series
+2. In `debian/changelog` use the version `0.4.0-1~ppa1` and the series
    (e.g. `noble`).
 3. Build with `debuild -S -sa` and upload with `dput ppa:<you>/dnstraf ...`.
 
