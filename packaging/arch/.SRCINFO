@@ -7,6 +7,6 @@ pkgbase = dnstraf
 	license = MIT
 	depends = python
 	source = https://github.com/KevinABauer/dnstraf/releases/download/v0.5.2/dnstraf-0.5.2.tar.gz
-	sha256sums = 1c3e12cd8bd6cc1f98c43f2da8de22dcbd6ee0f80bb984358dd4d8bb4b1d92a6
+	sha256sums = 5052ad1d17f537437a13e03c75de571cedf9fd91c42de7c97e57f4847a247961
 
 pkgname = dnstraf
