@@ -21,6 +21,7 @@ W=$(mktemp -d)          # mode 0700: nobody else can swap inputs or outputs
 OUT=$PWD/packaging-out
 mkdir -p "$OUT" "$W/in" "$W/out"
 cp -r "$HERE" "$W/in/packaging"
+cp -r "$HERE/../debian" "$W/in/debian"
 cp "$TARBALL" "$W/in/"
 trap 'rm -rf "$W"' EXIT
 
@@ -60,14 +61,14 @@ bash -c "$SMOKE"'
 }
 
 build_debian() {
-  run docker.io/library/debian:trixie '
+  run docker.io/library/debian:sid '
 set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq --no-install-recommends \
   build-essential debhelper dh-python python3 lintian devscripts libwww-perl man-db >/dev/null
 mkdir /b && cd /b
 cp /w/dnstraf-$V.tar.gz dnstraf_$V.orig.tar.gz && tar -xzf dnstraf_$V.orig.tar.gz
-cp -r /w/packaging/debian dnstraf-$V/debian
+cp -r /w/debian dnstraf-$V/debian
 cd dnstraf-$V
 dpkg-buildpackage -us -uc > /out/debian-build.log 2>&1 || { tail -30 /out/debian-build.log; exit 1; }
 grep -E "passed|failed" /out/debian-build.log | tail -1

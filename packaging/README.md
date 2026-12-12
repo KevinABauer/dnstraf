@@ -11,7 +11,7 @@ archive, so the checksum is ours):
 |---|---|---|
 | `arch/` | Arch Linux: the AUR (`PKGBUILD` + `.SRCINFO`) | `/usr/bin/dnstraf` |
 | `rpm/` | Fedora, EPEL (RHEL, Alma, Rocky), openSUSE, COPR (`dnstraf.spec`) | `%{_sbindir}/dnstraf` (`/usr/bin` on Fedora 42+) |
-| `debian/` | Debian, Ubuntu, PPAs: copy it to `debian/` in the unpacked tarball | `/usr/sbin/dnstraf` |
+| `../debian/` | Debian, Ubuntu, PPAs: at the top of the repository; copy it to `debian/` in the unpacked tarball | `/usr/sbin/dnstraf` |
 
 Every package:
 - runs the offline test suite during the build (`tests/dnstraf-test.py`);

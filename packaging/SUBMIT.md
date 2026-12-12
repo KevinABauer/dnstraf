@@ -122,11 +122,11 @@ any DNS server software.
 
 I am the upstream author and will maintain the package. I need a sponsor.
 The packaging is at
-https://github.com/KevinABauer/dnstraf/tree/master/packaging/debian
+https://github.com/KevinABauer/dnstraf/tree/master/debian
 ```
 
 The reply gives the bug number. Then change the first line of
-`packaging/debian/changelog` to `* Initial release. (Closes: #NNNNNNN)` and
+`debian/changelog` to `* Initial release. (Closes: #NNNNNNN)` and
 commit (this also clears lintian's `initial-upload-closes-no-bugs`).
 
 ### 4.2 Build and upload the source package to mentors
@@ -135,11 +135,11 @@ On a Debian or Ubuntu machine with your GPG key:
 
 ```
 sudo apt install devscripts debhelper dh-python dput-ng lintian
-git clone https://github.com/KevinABauer/dnstraf.git          # packaging/debian from master
+git clone https://github.com/KevinABauer/dnstraf.git          # debian/ from master
 curl -LO https://github.com/KevinABauer/dnstraf/releases/download/v0.4.0/dnstraf-0.4.0.tar.gz
 cp dnstraf-0.4.0.tar.gz dnstraf_0.4.0.orig.tar.gz
 tar xzf dnstraf_0.4.0.orig.tar.gz
-cp -r dnstraf/packaging/debian dnstraf-0.4.0/debian   # master, with the Closes: line in
+cp -r dnstraf/debian dnstraf-0.4.0/debian   # master, with the Closes: line in
 cd dnstraf-0.4.0
 debuild -S -sa -k<your-key-id>
 cd .. && lintian -I --pedantic dnstraf_0.4.0-1_source.changes
