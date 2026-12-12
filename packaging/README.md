@@ -22,8 +22,8 @@ Every package:
 ## Test-build all of them
 
 ```
-packaging/test-build.sh dnstraf-0.5.1.tar.gz            # arch debian fedora el10
-packaging/test-build.sh dnstraf-0.5.1.tar.gz debian     # just one
+packaging/test-build.sh dnstraf-0.5.2.tar.gz            # arch debian fedora el10
+packaging/test-build.sh dnstraf-0.5.2.tar.gz debian     # just one
 ```
 
 The script uses podman (or `PODMAN=docker`), with a fresh container per

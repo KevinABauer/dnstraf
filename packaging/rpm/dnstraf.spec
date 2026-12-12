@@ -1,5 +1,5 @@
 Name:           dnstraf
-Version:        0.5.1
+Version:        0.5.2
 Release:        1%{?dist}
 Summary:        Live DNS traffic monitor in the style of iptraf-ng
 
@@ -43,6 +43,9 @@ install -D -m 0644 docs/dnstraf.8 %{buildroot}%{_mandir}/man8/dnstraf.8
 %{_mandir}/man8/dnstraf.8*
 
 %changelog
+* Sun Dec 13 2026 Kevin Bauer <kevin@bauer.jp> - 0.5.2-1
+- Update to 0.5.2: tarball without debian/
+
 * Sun Dec 13 2026 Kevin Bauer <kevin@bauer.jp> - 0.5.1-1
 - Update to 0.5.1: TCP reassembly, Prometheus metrics, abuse notifications
 

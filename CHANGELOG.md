@@ -6,6 +6,12 @@ All notable changes to dnstraf. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-13
+
+### Changed
+- Release tarballs no longer include `debian/`; Debian takes it from the
+  repository. The program itself is unchanged from 0.5.1.
+
 ## [0.5.1] - 2026-12-13
 
 First public release.
@@ -148,7 +154,8 @@ First public release.
   - `--dump`, `--json`, `--log` and pcap replay;
   - in-kernel classic BPF filter.
 
-[Unreleased]: https://github.com/KevinABauer/dnstraf/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/KevinABauer/dnstraf/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/KevinABauer/dnstraf/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/KevinABauer/dnstraf/compare/v0.4.0...v0.5.1
 [0.4.0]: https://github.com/KevinABauer/dnstraf/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/KevinABauer/dnstraf/compare/v0.2.0...v0.3.0

@@ -1,6 +1,6 @@
-# Submitting dnstraf 0.5.1
+# Submitting dnstraf 0.5.2
 
-The filled-in forms and commands for each repository, for release v0.5.1. The
+The filled-in forms and commands for each repository, for release v0.5.2. The
 general process, and what each step means, is in [README.md](README.md).
 
 Checked on 2026-12-11: the name `dnstraf` is free in the AUR, Debian (no
@@ -41,7 +41,7 @@ below are drafts to send from kevin@bauer.jp.
        --chroot epel-9-x86_64 --chroot epel-10-x86_64 \
        --description "Live DNS traffic monitor in the style of iptraf-ng" \
        --instructions "dnf copr enable YOUR-FAS-NAME/dnstraf && dnf install dnstraf"
-   copr-cli build dnstraf https://github.com/KevinABauer/dnstraf/releases/download/v0.5.1/dnstraf-0.5.1-1.fc45.src.rpm
+   copr-cli build dnstraf https://github.com/KevinABauer/dnstraf/releases/download/v0.5.2/dnstraf-0.5.2-1.fc45.src.rpm
    ```
    It's noarch, so one architecture per release is enough. Adjust the Fedora
    chroots to the releases current on the day (`copr-cli list-chroots`).
@@ -58,8 +58,8 @@ below are drafts to send from kevin@bauer.jp.
 
    **Description:**
    ```
-   Spec URL: https://raw.githubusercontent.com/KevinABauer/dnstraf/v0.5.1/packaging/rpm/dnstraf.spec
-   SRPM URL: https://github.com/KevinABauer/dnstraf/releases/download/v0.5.1/dnstraf-0.5.1-1.fc45.src.rpm
+   Spec URL: https://raw.githubusercontent.com/KevinABauer/dnstraf/v0.5.2/packaging/rpm/dnstraf.spec
+   SRPM URL: https://github.com/KevinABauer/dnstraf/releases/download/v0.5.2/dnstraf-0.5.2-1.fc45.src.rpm
    Description:
    dnstraf shows DNS traffic on a full-screen terminal display in the style of
    iptraf-ng: a live list of queries and responses, query types by protocol
@@ -96,7 +96,7 @@ Owner: Kevin Bauer <kevin@bauer.jp>
 X-Debbugs-Cc: debian-devel@lists.debian.org
 
 * Package name    : dnstraf
-  Version         : 0.5.1
+  Version         : 0.5.2
   Upstream Contact: Kevin Bauer <kevin@bauer.jp>
 * URL             : https://dnstraf.org
 * License         : Expat
@@ -136,13 +136,13 @@ On a Debian or Ubuntu machine with your GPG key:
 ```
 sudo apt install devscripts debhelper dh-python dput-ng lintian
 git clone https://github.com/KevinABauer/dnstraf dnstraf-git
-curl -L -o dnstraf_0.5.1.orig.tar.gz https://github.com/KevinABauer/dnstraf/archive/refs/tags/v0.5.1.tar.gz
-tar xzf dnstraf_0.5.1.orig.tar.gz
-cp -r dnstraf-git/debian dnstraf-0.5.1/
-cd dnstraf-0.5.1
+curl -L -o dnstraf_0.5.2.orig.tar.gz https://github.com/KevinABauer/dnstraf/archive/refs/tags/v0.5.2.tar.gz
+tar xzf dnstraf_0.5.2.orig.tar.gz
+cp -r dnstraf-git/debian dnstraf-0.5.2/
+cd dnstraf-0.5.2
 debuild -S -sa -k<your-key-id>
-cd .. && lintian -I --pedantic dnstraf_0.5.1-1_source.changes
-dput mentors dnstraf_0.5.1-1_source.changes
+cd .. && lintian -I --pedantic dnstraf_0.5.2-1_source.changes
+dput mentors dnstraf_0.5.2-1_source.changes
 ```
 
 The orig is GitHub's tag tarball, the same file `debian/watch` fetches.
@@ -157,7 +157,7 @@ The page it gives you lists the package and its lintian results.
 `reportbug sponsorship-requests`, or email `submit@bugs.debian.org`:
 
 ```
-Subject: RFS: dnstraf/0.5.1-1 [ITP] -- live DNS traffic monitor in the style of iptraf-ng
+Subject: RFS: dnstraf/0.5.2-1 [ITP] -- live DNS traffic monitor in the style of iptraf-ng
 
 Package: sponsorship-requests
 Severity: wishlist
@@ -167,7 +167,7 @@ Dear mentors,
 I am looking for a sponsor for my package "dnstraf":
 
  * Package name     : dnstraf
-   Version          : 0.5.1-1
+   Version          : 0.5.2-1
    Upstream contact : Kevin Bauer <kevin@bauer.jp>
  * URL              : https://dnstraf.org
  * License          : Expat
@@ -182,11 +182,11 @@ To access further information about this package, please visit:
 https://mentors.debian.net/package/dnstraf/
 
 Alternatively, you can download the package with 'dget' using this command:
-  dget -x https://mentors.debian.net/debian/pool/main/d/dnstraf/dnstraf_0.5.1-1.dsc
+  dget -x https://mentors.debian.net/debian/pool/main/d/dnstraf/dnstraf_0.5.2-1.dsc
 
 Changes for the initial release:
 
- dnstraf (0.5.1-1) unstable; urgency=medium
+ dnstraf (0.5.2-1) unstable; urgency=medium
  .
    * Initial release. (Closes: #1157138)
 
@@ -209,9 +209,9 @@ automatically.
 2. For each Ubuntu series (e.g. `noble`, `questing`), in the unpacked source
    from step 4.2:
    ```
-   dch -v 0.5.1-1~ppa1~noble1 -D noble "PPA build for noble."
+   dch -v 0.5.2-1~ppa1~noble1 -D noble "PPA build for noble."
    debuild -S -sa -k<your-key-id>
-   dput ppa:YOUR-LAUNCHPAD-NAME/dnstraf ../dnstraf_0.5.1-1~ppa1~noble1_source.changes
+   dput ppa:YOUR-LAUNCHPAD-NAME/dnstraf ../dnstraf_0.5.2-1~ppa1~noble1_source.changes
    ```
    Users then: `sudo add-apt-repository ppa:YOUR-LAUNCHPAD-NAME/dnstraf && sudo apt install dnstraf`.
 
