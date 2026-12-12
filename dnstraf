@@ -459,7 +459,10 @@ def strip_link(linktype, d):
 
 class PcapSource:
     def __init__(self, path):
-        self.f = sys.stdin.buffer if path == "-" else open(path, "rb")
+        try:
+            self.f = sys.stdin.buffer if path == "-" else open(path, "rb")
+        except OSError as e:
+            raise SystemExit("dnstraf: %s: %s" % (path, e.strerror))
         hdr = self.f.read(24)
         magic = hdr[:4]
         if magic == b"\x0a\x0d\x0d\x0a":
@@ -2133,7 +2136,10 @@ def main(argv=None):
         where = args.interface or "all interfaces"
         if args.port != 53:
             where += " port %d" % args.port
-    log = open(args.log, "a", buffering=1) if args.log else None
+    try:
+        log = open(args.log, "a", buffering=1) if args.log else None
+    except OSError as e:
+        raise SystemExit("dnstraf: --log %s: %s" % (args.log, e.strerror))
     try:
         zones = load_zones(args.zones)
     except OSError as e:

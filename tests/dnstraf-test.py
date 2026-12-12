@@ -652,5 +652,14 @@ for i in range(3000):
 check("the ID index stays in step with the pending table as queries time out",
       (len(lat.pending), True), (sum(len(v) for v in lat.by_id.values()), len(lat.by_id) <= len(lat.pending)))
 
+# L5: files that can't be opened give a message, not a traceback
+for desc, extra, msg in (("--pcap of a missing file", ["--pcap", os.path.join(tmp, "nope.pcap")], "No such file"),
+                         ("--log into a directory", ["--pcap", lp, "--log", tmp], "Is a directory"),
+                         ("--log under a missing directory", ["--pcap", lp, "--log", os.path.join(tmp, "no", "x.tsv")],
+                          "No such file")):
+    p = subprocess.run([sys.executable, TOOL, "--dump"] + extra, capture_output=True, text=True)
+    check("%s: exit 1 with a message, no traceback" % desc, (1, True, False),
+          (p.returncode, p.stderr.startswith("dnstraf: ") and msg in p.stderr, "Traceback" in p.stderr))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
