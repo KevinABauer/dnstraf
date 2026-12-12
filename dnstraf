@@ -535,7 +535,9 @@ class Latency:
     """Query-to-response times, as seen at the capture point: on a server, how
     long it took to answer; on a client, the round trip. A query and its
     response are paired on protocol, both addresses and ports, message ID,
-    type and name. A retransmitted query restarts the clock.
+    type and name. A retransmitted query restarts the clock. A response with
+    no question (some FORMERR answers, some middleboxes) is paired on protocol,
+    addresses, ports and message ID alone, with the oldest such query.
 
     Percentiles come from a log histogram with 20 buckets a decade, so they
     run at most about 12% high (and never above the exact maximum). Counts,
@@ -551,6 +553,7 @@ class Latency:
 
     def __init__(self):
         self.pending = collections.OrderedDict()     # pairing key -> query time, oldest first
+        self.by_id = {}                              # key without type and name -> {pairing key: None}
         self.hist = {p: [0] * (len(self.EDGES) + 1) for p in PROTOS}
         self.recent = collections.deque(maxlen=120)  # [second, histogram over every protocol]
         self.count = collections.Counter()           # protocol -> answered
@@ -565,26 +568,44 @@ class Latency:
         ends = (ev.src, ev.sport, ev.dst, ev.dport) if query else (ev.dst, ev.dport, ev.src, ev.sport)
         return (ev.proto,) + ends + (ev.qid, ev.qtype, ev.qname)
 
+    def _take(self, k):
+        """Remove pending key K; its query time, or None."""
+        ts = self.pending.pop(k, None)
+        if ts is not None:
+            ids = self.by_id.get(k[:6])
+            if ids is not None:
+                ids.pop(k, None)
+                if not ids:
+                    del self.by_id[k[:6]]
+        return ts
+
     def expire(self, now):
         while self.pending:
             k, ts = next(iter(self.pending.items()))
             if now - ts <= self.TIMEOUT:
                 break
-            del self.pending[k]
+            self._take(k)
             self.unanswered[k[0]] += 1
 
     def query(self, ev):
         k = self._key(ev, True)
-        self.pending.pop(k, None)                    # a retransmission: time from the latest
+        self._take(k)                                # a retransmission: time from the latest
         self.pending[k] = ev.ts
+        self.by_id.setdefault(k[:6], {})[k] = None
         self.expire(ev.ts)
         if len(self.pending) > self.MAX_PENDING:
-            k, _ts = self.pending.popitem(last=False)
-            self.unanswered[k[0]] += 1
+            old = next(iter(self.pending))
+            self._take(old)
+            self.unanswered[old[0]] += 1
 
     def response(self, ev):
         """Seconds since the matching query, or None."""
-        ts = self.pending.pop(self._key(ev, False), None)
+        k = self._key(ev, False)
+        if ev.qtype is None:                         # no question: pair on the ID alone
+            ids = self.by_id.get(k[:6])
+            if ids:
+                k = min(ids, key=self.pending.__getitem__)
+        ts = self._take(k)
         self.expire(ev.ts)
         if ts is None:
             self.unmatched += 1
@@ -599,7 +620,7 @@ class Latency:
         self.count[p] += 1
         self.sum[p] += lat
         self.max[p] = max(self.max[p], lat)
-        entry = (lat, ev.ts, p, ev.dst, type_name(ev.qtype), ev.qname, rcode_name(ev.rcode))
+        entry = (lat, ev.ts, p, ev.dst, type_name(k[6]), k[7], rcode_name(ev.rcode))   # the query's name
         if len(self.slowest) < 10:
             heapq.heappush(self.slowest, entry)
         elif lat > self.slowest[0][0]:

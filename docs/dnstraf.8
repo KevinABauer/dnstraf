@@ -211,7 +211,8 @@ The lower table shows the last 10 complete seconds: queries per second and bit/s
 in and out per type, and the best complete second each type has had.
 .SH RESPONSE-TIME PAGE
 A query waits until the response with the mirrored addresses and ports, the same
-message ID, type and name arrives; a retransmission restarts the clock. The time
+message ID, type and name arrives (a response with no question section is paired
+on the message ID alone); a retransmission restarts the clock. The time
 is measured at the capture point: on a server, how long it took to answer.
 Percentiles come from a log histogram and read at most about 12% high; counts,
 maximum and mean are exact. Queries unanswered after 5 seconds count as

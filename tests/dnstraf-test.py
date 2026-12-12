@@ -631,5 +631,26 @@ check("--pcap --seconds 1 stops after the first second of capture time", (0, 8, 
 rc, ev, s, err = run_tool(lp, "--zones", "none", "--seconds", "2.0105")
 check("--pcap --seconds 2.0105 keeps the packets before that point", 12, len(ev))
 
+# L3: a response with no question section (QDCOUNT 0) still pairs with its query
+noq = struct.pack("!HHHHHH", 21, 0x8001, 0, 0, 0, 0)            # FORMERR, header only
+nq_frames = [(T0, U(C4, 42000, S4, 53, query("q.example.com", 1, qid=21))),
+             (T0 + 0.001, U(S4, 53, C4, 42000, noq)),
+             (T0 + 0.010, U(C4, 42001, S4, 53, query("r.example.com", 1, qid=22))),
+             (T0 + 0.020, U(S4, 53, C4, 42001, struct.pack("!HHHHHH", 23, 0x8001, 0, 0, 0, 0))),  # other ID
+             (T0 + 9.0, U(C4, 42002, S4, 53, query("s.example.com", 1, qid=24)))]
+nqp = os.path.join(tmp, "noquestion.pcap")
+with open(nqp, "wb") as f:
+    f.write(pcap_ts(nq_frames))
+rc, ev, s, err = run_tool(nqp, "--zones", "none")
+L = s["latency"]
+check("a header-only FORMERR pairs on the ID: answered, 1 ms, query's name in the slowest list",
+      (1, 1.0, 1, 1, "q.example.com"),
+      (L["answered"], L["max_ms"], L["unmatched_responses"], L["unanswered"], (L["slowest"] or [{}])[0].get("qname")))
+lat = dt.Latency()
+for i in range(3000):
+    lat.query(dt.Event(T0 + i * 0.01, "UDP4", C4, 1000 + i % 7, S4, 53, False, 0, 1, "x%d.example" % i, 0, 30, (), i % 50))
+check("the ID index stays in step with the pending table as queries time out",
+      (len(lat.pending), True), (sum(len(v) for v in lat.by_id.values()), len(lat.by_id) <= len(lat.pending)))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

@@ -88,6 +88,10 @@ How dnstraf works, where its limits are, and why it is built the way it is.
   addresses and ports, message ID, type and name. The response with the
   mirrored key takes it out. A retransmitted query (same key) restarts the
   clock.
+  - A response with no question section (some FORMERR answers, some
+    firewalls and middleboxes) can't carry the type and name. It is paired on
+    protocol, addresses, ports and message ID alone, through a second index
+    kept in step with the pending table, with the oldest such query.
 - **What it measures:** the time between the two packets at the capture point.
   On a server that's how long the server took to answer (plus the kernel). On
   a client it's the round trip.
