@@ -19,7 +19,7 @@ package() {
   cd "$pkgname-$pkgver"
   install -Dm755 dnstraf "$pkgdir/usr/bin/dnstraf"
   sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3|' "$pkgdir/usr/bin/dnstraf"
-  install -Dm644 docs/dnstraf.8 "$pkgdir/usr/share/man/man8/dnstraf.8"
+  install -Dm644 docs/dnstraf.1 "$pkgdir/usr/share/man/man1/dnstraf.1"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname"
 }

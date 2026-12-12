@@ -29,9 +29,9 @@ Python 3 script with no dependencies beyond the standard library.
 # A single Python script: nothing to build.
 
 %install
-install -D -m 0755 dnstraf %{buildroot}%{_sbindir}/dnstraf
-install -D -m 0644 docs/dnstraf.8 %{buildroot}%{_mandir}/man8/dnstraf.8
-%py3_shebang_fix %{buildroot}%{_sbindir}/dnstraf
+install -D -m 0755 dnstraf %{buildroot}%{_bindir}/dnstraf
+install -D -m 0644 docs/dnstraf.1 %{buildroot}%{_mandir}/man1/dnstraf.1
+%py3_shebang_fix %{buildroot}%{_bindir}/dnstraf
 
 %check
 %{python3} -I tests/dnstraf-test.py
@@ -39,12 +39,13 @@ install -D -m 0644 docs/dnstraf.8 %{buildroot}%{_mandir}/man8/dnstraf.8
 %files
 %license LICENSE
 %doc README.md CHANGELOG.md
-%{_sbindir}/dnstraf
-%{_mandir}/man8/dnstraf.8*
+%{_bindir}/dnstraf
+%{_mandir}/man1/dnstraf.1*
 
 %changelog
 * Sun Dec 13 2026 Kevin Bauer <kevin@bauer.jp> - 0.5.2-1
-- Update to 0.5.2: tarball without debian/
+- Update to 0.5.2: tarball without debian/, man page in section 1,
+  program in /usr/bin
 
 * Sun Dec 13 2026 Kevin Bauer <kevin@bauer.jp> - 0.5.1-1
 - Update to 0.5.1: TCP reassembly, Prometheus metrics, abuse notifications

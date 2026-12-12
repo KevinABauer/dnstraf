@@ -9,8 +9,14 @@ All notable changes to dnstraf. The format follows
 ## [0.5.2] - 2026-12-13
 
 ### Changed
+- The man page is now `dnstraf(1)`, and `make install` and the packages put
+  the program in `bin` instead of `sbin`: replaying a capture needs no root.
+  If you installed an earlier version with `make install`, remove the old
+  `sbin/dnstraf` and `man8/dnstraf.8`.
 - Release tarballs no longer include `debian/`; Debian takes it from the
-  repository. The program itself is unchanged from 0.5.1.
+  repository.
+
+The program itself is unchanged from 0.5.1.
 
 ## [0.5.1] - 2026-12-13
 

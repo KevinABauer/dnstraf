@@ -141,7 +141,7 @@ Tested with PowerDNS Authoritative 5.0 on AlmaLinux 10 (Python 3.12).
 It's a single executable file:
 
 ```sh
-sudo install -m 755 dnstraf /usr/local/sbin/dnstraf
+sudo install -m 755 dnstraf /usr/local/bin/dnstraf
 ```
 
 or, from a checkout, with the man page:

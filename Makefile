@@ -9,11 +9,11 @@ all:
 	@echo "dnstraf $(VERSION): make install | uninstall | test | test-live | dist | notes"
 
 install:
-	install -D -m 755 dnstraf $(DESTDIR)$(PREFIX)/sbin/dnstraf
-	install -D -m 644 docs/dnstraf.8 $(DESTDIR)$(PREFIX)/share/man/man8/dnstraf.8
+	install -D -m 755 dnstraf $(DESTDIR)$(PREFIX)/bin/dnstraf
+	install -D -m 644 docs/dnstraf.1 $(DESTDIR)$(PREFIX)/share/man/man1/dnstraf.1
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/sbin/dnstraf $(DESTDIR)$(PREFIX)/share/man/man8/dnstraf.8
+	rm -f $(DESTDIR)$(PREFIX)/bin/dnstraf $(DESTDIR)$(PREFIX)/share/man/man1/dnstraf.1
 
 test:
 	$(PYTHON) -I tests/dnstraf-test.py
