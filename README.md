@@ -16,7 +16,7 @@ kernel BPF filter means Python only ever sees DNS packets.
 A replay of the demo capture, with a few table rows trimmed:
 
 ```
- dnstraf 0.5.0  DNS traffic on demo.pcap   3 ABUSE: press a                                        replay  17:29:49
+ dnstraf 0.5.1  DNS traffic on demo.pcap   3 ABUSE: press a                                        replay  17:29:49
 ┌─ Live queries and responses ─────────────────────────────────────────────────────────────────────────────────────┐
 │Time     Prot   Client                             Type    Name                    Rcode     Size    Resp Flags   │
 │00:02:59 UDP4 Q 203.0.113.88#42634                 TXT     _dmarc.example.com                  47                 │

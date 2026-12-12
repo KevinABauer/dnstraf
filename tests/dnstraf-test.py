@@ -608,7 +608,7 @@ check("BPF: --port 5353 accepts 5353 and drops 53", (True, False),
        bpf_run(dt.bpf_assemble(dt.bpf_program(5353)), U(C4, 1, S4, 53, b"x" * 20)) > 0))
 check("BPF: program fits the kernel limit", True, len(prog) < 4096)
 
-# ------------------------------------------------------------ review fixes (0.5.0)
+# ------------------------------------------------------------ review fixes (0.5.1)
 
 # M1, L4: --abuse values that would crash the window or switch a check off are refused
 for spec, msg in (("window=0", "at least 1 second"), ("window=0.5", "at least 1 second"),
