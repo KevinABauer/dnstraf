@@ -172,6 +172,57 @@ How dnstraf works, where its limits are, and why it is built the way it is.
     address family.
   - These are suggestions to review, not something dnstraf applies.
 
+## Metrics export
+
+- **What:** `metrics_text(stats, now)` renders the Prometheus text format
+  (0.0.4) from the same counters the pages show. Counters by type, rcode,
+  protocol and direction; gauges for the last 10 s (bit/s, queries/s) and the
+  last 60 s (response-time percentiles); a summary per protocol for response
+  times since the start; active abuse findings by kind and severity, every kind
+  always present so alert rules see 0 rather than nothing.
+- **Bounded labels:** types and rcodes without a name in dnstraf are counted as
+  `other`. Without that, a scanner sending random QTYPEs would create a new
+  series per value. No client address, name or zone is a label: those belong
+  on the pages, not in a time-series database.
+- **When:** the capture loop renders on `--metrics-interval` (10 s) and at
+  exit. Nothing renders per packet.
+- **File:** written to a random temporary name beside the target
+  (`mkstemp`, so `O_EXCL`), mode 0644, then `os.replace`d over it. A reader
+  sees the old file or the new one, never half; a symlink at the path is
+  replaced, not followed. The first write happens at start, so a bad path is a
+  usage error; a later failure is retried and reported at exit.
+- **HTTP:** `http.server` on a daemon thread. The handler only hands out the
+  last rendered bytes, so a scrape touches no counter and needs no lock, and a
+  slow scraper can't hold up capture. Only `/` and `/metrics` answer; requests
+  time out after 5 seconds; nothing is logged. It listens on 127.0.0.1 unless
+  told otherwise, because it has no authentication.
+
+## Abuse notifications
+
+- **Changes:** `Abuse.evaluate` records each finding's start and end in a
+  bounded queue. The engine hands the queue to the notifier after each packet
+  and on each tick of the main loop.
+- **No shell:** `--on-abuse` is split with `shlex` once at start, its program
+  looked up on `PATH` (missing is a usage error), and run with
+  `subprocess.Popen` and a list. The finding's details never go on the
+  command line; they go in `DNSTRAF_*` variables, with control characters
+  replaced, so no value from the network can become syntax or a new option.
+  The address in `DNSTRAF_WHO` is formatted by dnstraf and a zone comes from
+  `--zones`, but the rule holds even if that changes.
+- **Never blocking:** the command gets `/dev/null` for input and output, its
+  own session, and no wait. Finished commands are reaped on later calls; at
+  most 4 run at once, 200 more queue, the rest are dropped and counted; one
+  running past 30 seconds is killed. At exit dnstraf gives them up to 10
+  seconds and reports failures on stderr.
+- **Rate limit:** a finding (kind and who) whose start was reported is not
+  reported again if it restarts within 5 minutes, and neither is that
+  restart's end, so a finding that flaps around its threshold doesn't page
+  someone every minute. The next report carries the count of held repeats
+  (`DNSTRAF_HELD`). Up to 10,000 keys are remembered.
+- **Syslog:** `syslog.syslog()` with facility daemon and a priority by
+  severity, same rate limit. The C library may block on a stuck `/dev/log`
+  stream socket; with a datagram socket (the usual case) it doesn't.
+
 ## Limits
 
 - **IPv6 extension headers and fragments** are dropped by the kernel filter.

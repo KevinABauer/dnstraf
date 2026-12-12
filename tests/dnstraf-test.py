@@ -796,5 +796,192 @@ for i in range(200):                       # out-of-order data past the per-stre
     fl.add(T0, dt.decode_l4(S(C4, 1, S4, 53, 1000 + 2000 * (i + 1), b"\x99" * 1000)), 1040)
 check("TCP: out-of-order data per stream is capped", True, all(f.ooo_bytes <= fl.MAX_OOO for f in fl.flows.values()))
 
+# ------------------------------------------------------------ Prometheus metrics
+
+import re
+import stat
+import urllib.error
+import urllib.request
+
+mdir = tempfile.mkdtemp(dir=tmp)
+mfile = os.path.join(mdir, "dnstraf.prom")
+rc, ev, s, err = run_tool(ap, *(abuse_args + ("--metrics-file", mfile)))
+text = open(mfile).read()
+SAMPLE = re.compile(r'^dnstraf_[a-z_]+(\{([a-z]+="([^"\\]|\\.)*",?)+\})? -?[0-9.e+-]+$')
+check("metrics: every line is a comment or a valid sample", [],
+      [l for l in text.splitlines() if not l.startswith("# ") and not SAMPLE.match(l)])
+fams = re.findall(r"^# TYPE (\S+) (\S+)$", text, re.M)
+check("metrics: every family has HELP and TYPE, each once", (True, True),
+      (all("# HELP %s " % f in text for f, _k in fams), len(fams) == len(set(fams))))
+
+
+def mval(text, metric, **labels):
+    tot = 0
+    for l in text.splitlines():
+        m = re.match(r"^(\w+)(?:\{(.*)\})? (\S+)$", l)
+        if m and m.group(1) == metric:
+            have = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', m.group(2) or ""))
+            if all(have.get(k) == v for k, v in labels.items()):
+                tot += float(m.group(3))
+    return tot
+
+
+check("metrics: queries and responses add up to the summary",
+      tuple(float(sum(sum(v.values()) for v in s[k].values())) for k in ("queries", "responses")),
+      (mval(text, "dnstraf_queries_total"), mval(text, "dnstraf_responses_total")))
+check("metrics: active abuse findings by kind match the summary",
+      sorted(f["kind"] for f in s["abuse"]["active"]),
+      sorted(k for k in dt.Abuse.SEVERITY for _ in range(int(mval(text, "dnstraf_abuse_findings", kind=k)))))
+check("metrics: response-time count matches answered queries", s["latency"]["answered"],
+      mval(text, "dnstraf_response_time_seconds_count"))
+check("metrics: no client addresses in the output", False, "203.0.113.77" in text or "198.51.100" in text)
+check("metrics: the file is replaced, not left half-written, and readable by others",
+      (["dnstraf.prom"], 0o644), (sorted(os.listdir(mdir)), stat.S_IMODE(os.stat(mfile).st_mode)))
+
+odd = [(T0, U(C4, 40001, S4, 53, query("odd.example", 9999, qid=1))),
+       (T0 + 0.001, U(S4, 53, C4, 40001, response("odd.example", 9999, rcode=13, qid=1))),
+       (T0 + 0.002, U(C4, 40002, S4, 53, query("odd.example", 9998, qid=2)))]
+op = os.path.join(tmp, "odd.pcap")
+with open(op, "wb") as f:
+    f.write(pcap_ts(odd))
+rc, ev, s, err = run_tool(op, "--zones", "none", "--metrics-file", mfile)
+text = open(mfile).read()
+check("metrics: unknown types and rcodes count as \"other\", not one label each",
+      (2.0, 1.0, False), (mval(text, "dnstraf_queries_total", type="other"),
+                          mval(text, "dnstraf_responses_total", rcode="other"), "TYPE9999" in text))
+check("metrics: label values are escaped", 'a\\"b\\\\c\\nd', dt._esc('a"b\\c\nd'))
+
+target = os.path.join(mdir, "target")
+with open(target, "w") as f:
+    f.write("keep")
+link = os.path.join(mdir, "link.prom")
+os.symlink(target, link)
+dt.write_atomic(link, b"x 1\n")
+check("metrics: a symlink at the path is replaced, its target left alone",
+      (False, "keep", "x 1\n"), (os.path.islink(link), open(target).read(), open(link).read()))
+check("metrics: no temporary files left behind", [], [n for n in os.listdir(mdir) if n.startswith(".")])
+
+rc, ev, s, err = run_tool(op, "--metrics-file", os.path.join(tmp, "missing", "m.prom"))
+check("metrics: a file in a missing directory is a clear error at start",
+      (1, True, False, []), (rc, err.startswith("dnstraf: --metrics-file "), "Traceback" in err, ev))
+for bad in ("abc", "70000", "::1:9100", "host:"):
+    rc, ev, s, err = run_tool(op, "--metrics-listen", bad)
+    check("metrics: --metrics-listen %s is refused" % bad, (1, True), (rc, err.startswith("dnstraf: --metrics-listen")))
+rc, ev, s, err = run_tool(op, "--metrics-interval", "0")
+check("metrics: --metrics-interval 0 is refused", (1, True), (rc, "--metrics-interval" in err))
+check("metrics: listen specs", [("127.0.0.1", 9100), ("0.0.0.0", 9100), ("::1", 9100), ("192.0.2.1", 80)],
+      [dt.parse_listen(x) for x in ("9100", ":9100", "[::1]:9100", "192.0.2.1:80")])
+
+with socket.socket() as probe:
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+st = dt.Stats()
+m = dt.Metrics(listen="127.0.0.1:%d" % port, interval=10)
+m.tick(st, time.time(), force=True)
+r = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % port, timeout=5)
+body = r.read()
+check("metrics: the HTTP endpoint serves the text", (200, True, m.body),
+      (r.status, r.headers["Content-Type"].startswith("text/plain; version=0.0.4"), body))
+try:
+    urllib.request.urlopen("http://127.0.0.1:%d/other" % port, timeout=5)
+    code = 200
+except urllib.error.HTTPError as e:
+    code = e.code
+check("metrics: other paths get 404", 404, code)
+before = m.body
+m.tick(st, time.time())
+check("metrics: renders only when the interval is up", True, m.body is before)
+m.close()
+with socket.socket() as probe:
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    probe.bind(("127.0.0.1", port))      # the port is free again after close()
+    probe.listen(1)
+    try:
+        dt.Metrics(listen="127.0.0.1:%d" % port)
+        bound = "no error"
+    except SystemExit as e:
+        bound = str(e).split(":")[0] + ":" + str(e).split(":")[1]
+check("metrics: a port in use is a clear error", "dnstraf: --metrics-listen 127.0.0.1", bound)
+
+# ------------------------------------------------------------ abuse hook and syslog
+
+hook = os.path.join(tmp, "hook.py")
+with open(hook, "w") as f:
+    f.write("#!%s\nimport json, os, sys\n"
+            "with open(sys.argv[1], 'a') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[2:], 'env': {k: v for k, v in os.environ.items()"
+            " if k.startswith('DNSTRAF_')}}) + '\\n')\n" % sys.executable)
+os.chmod(hook, 0o755)
+hlog = os.path.join(tmp, "hook.log")
+pwned = os.path.join(tmp, "pwned")
+rc, ev, s, err = run_tool(ap, *(abuse_args + ("--on-abuse", "%s %s ; touch %s $(touch %s)" % (hook, hlog, pwned, pwned))))
+runs = [json.loads(l) for l in open(hlog)]
+check("hook: one run per finding that started", sorted("start " + f["kind"] for f in s["abuse"]["active"]),
+      sorted(r["env"]["DNSTRAF_EVENT"] + " " + r["env"]["DNSTRAF_KIND"] for r in runs))
+check("hook: no shell: ; and $( ) reach the command as plain words, nothing runs",
+      (True, False), (all(r["argv"] == [";", "touch", pwned, "$(touch", pwned + ")"] for r in runs),
+                      os.path.exists(pwned)))
+fl = next(r["env"] for r in runs if r["env"]["DNSTRAF_KIND"] == "FLOOD")
+check("hook: the details are in the environment", ("203.0.113.77", "high", True, "", "0"),
+      (fl["DNSTRAF_WHO"], fl["DNSTRAF_SEVERITY"], "queries/s" in fl["DNSTRAF_EVIDENCE"], fl["DNSTRAF_ENDED"],
+       fl["DNSTRAF_HELD"]))
+check("hook: a clean run says nothing on stderr", "", err)
+rc, ev, s, err = run_tool(op, "--on-abuse", "/nonexistent/hook")
+check("hook: a command that doesn't exist is a clear error at start", (1, True), (rc, "not found" in err))
+rc, ev, s, err = run_tool(op, "--on-abuse", "'unclosed")
+check("hook: bad quoting is a clear error", (1, True), (rc, err.startswith("dnstraf: --on-abuse")))
+check("hook: control characters and NUL never reach the environment", "a?b?c?d", dt._env_text("a\nb\x00c\x1bd"))
+
+
+class FakeSyslog:
+    LOG_WARNING, LOG_NOTICE, LOG_INFO = 4, 5, 6
+
+    def __init__(self):
+        self.lines = []
+
+    def syslog(self, prio, msg):
+        self.lines.append((prio, msg))
+
+
+def finding(kind, who, first, **kw):
+    f = {"kind": kind, "who": who, "severity": dt.Abuse.SEVERITY[kind], "first": first, "last": first,
+         "evidence": "e", "score": 1}
+    f.update(kw)
+    return f
+
+
+n = dt.Notifier()
+n.syslog = FakeSyslog()
+q = __import__("collections").deque()
+f1 = finding("FLOOD", "192.0.2.1", 0)
+for t, change in ((0, ("start", f1)), (70, ("end", dict(f1, ended=70))), (100, ("start", finding("FLOOD", "192.0.2.1", 100))),
+                  (170, ("end", finding("FLOOD", "192.0.2.1", 100, ended=170))),
+                  (110, ("start", finding("SCANNER", "192.0.2.2", 110))),
+                  (400, ("start", finding("FLOOD", "192.0.2.1", 400)))):
+    q.append(change)
+    n.handle(q, t)
+check("syslog: repeats of a finding within HOLD seconds are held back, then counted",
+      [(4, "abuse start: FLOOD 192.0.2.1 (high): e"), (4, "abuse end: FLOOD 192.0.2.1 (high): e"),
+       (6, "abuse start: SCANNER 192.0.2.2 (info): e"),
+       (4, "abuse start: FLOOD 192.0.2.1 (high): e [1 repeats not reported]")], n.syslog.lines)
+
+n = dt.Notifier(cmd="%s -c 'import time; time.sleep(5)'" % sys.executable)
+n.TIMEOUT = 0.3
+q = __import__("collections").deque(("start", finding("FLOOD", "192.0.2.%d" % i, 0)) for i in range(250))
+t0 = time.monotonic()
+n.handle(q, 0)
+spent = time.monotonic() - t0
+check("hook: handing over 250 findings doesn't wait for commands", True, spent < 2)
+check("hook: at most MAX_RUNNING at once, the queue is bounded, the rest dropped and counted",
+      (4, 196, 50), (len(n.running), len(n.queue), n.dropped))
+time.sleep(0.5)
+n.queue.clear()
+n.tick()
+check("hook: a command running past TIMEOUT is killed and counted as failed", (0, 4),
+      (len(n.running), n.failed))
+ab = dt.Abuse()
+check("abuse: the list of new findings is bounded when nothing reads it", (1000, 1000),
+      (ab.new.maxlen, ab.changes.maxlen))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

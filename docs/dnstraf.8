@@ -17,6 +17,13 @@ dnstraf \- live DNS traffic monitor
 .BR monitor | stats | bytes | latency | abuse ]
 .RB [ \-\-save\-dir
 .IR dir ]
+.RB [ \-\-metrics\-file
+.IR path ]
+.RB [ \-\-metrics\-listen
+.RI [ addr :] port ]
+.RB [ \-\-on\-abuse
+.IR command ]
+.RB [ \-\-syslog ]
 .br
 .B dnstraf
 .BR \-\-dump | \-\-json
@@ -146,6 +153,38 @@ saves the screen (default: the current directory). The directory must exist.
 .BI \-\-interval " seconds"
 Screen refresh interval (default 0.5).
 .TP
+.BI \-\-metrics\-file " path"
+Write the counters in the Prometheus text format to
+.IR path ,
+for example in the node exporter's textfile collector directory. The file is
+replaced in one step (written beside it, then renamed), so a reader never sees
+half of it. See METRICS.
+.TP
+\fB\-\-metrics\-listen\fR [\fIaddr\fB:\fR]\fIport\fR
+Serve the same text over HTTP at
+.B /metrics
+on
+.IR port ,
+on 127.0.0.1 when no address is given;
+.BI : port
+listens on every IPv4 address and
+.BI [ addr6 ]: port
+on an IPv6 address. There is no authentication: keep it on a trusted network.
+.TP
+.BI \-\-metrics\-interval " seconds"
+How often the metrics are brought up to date (default 10). With
+.BR \-r ,
+the file is written once more at the end of the replay.
+.TP
+.BI \-\-on\-abuse " command"
+Run
+.I command
+when an abuse finding starts or ends. See NOTIFICATIONS.
+.TP
+.B \-\-syslog
+Log abuse findings starting and ending to syslog (facility daemon; warning for
+high, notice for medium, info for informational findings).
+.TP
 .B \-\-version
 Print the version and exit.
 .SH KEYS
@@ -254,6 +293,67 @@ A finding ends after a whole quiet window. With
 or
 .BR \-\-json ,
 an alert line is printed when a finding starts.
+.SH METRICS
+Metric names start with
+.BR dnstraf_ .
+Counters: queries by type and protocol, responses by rcode and protocol,
+requests with other opcodes, TCP connections and retransmitted segments,
+undecoded packets, DNSSEC OK queries, truncated responses, IP bytes and packets
+by protocol and direction, IP bytes by type and direction, unanswered queries
+and unmatched responses. Gauges: bandwidth in and out and the query rate over
+the last 10 seconds, queries waiting for a response, response-time percentiles
+over the last 60 seconds, and active abuse findings by kind and severity. The
+response time is also a summary per protocol (50th, 95th and 99th percentiles
+since the start, sum and count).
+.PP
+Types and rcodes that
+.B dnstraf
+has no name for are counted as
+.BR other ,
+so random values on the wire can't create endless label sets. No client
+addresses or names are exported. The counters start again from zero on a reset
+.RB ( r );
+.B dnstraf_start_time_seconds
+says when.
+.SH NOTIFICATIONS
+.B \-\-on\-abuse
+splits
+.I command
+into words as a shell would, but runs it without a shell, so nothing about a
+finding can be read as shell syntax. The details are in its environment:
+.BR DNSTRAF_EVENT " (" start " or " end ),
+.BR DNSTRAF_KIND ,
+.BR DNSTRAF_WHO " (the address or zone),"
+.BR DNSTRAF_SEVERITY ,
+.BR DNSTRAF_EVIDENCE ,
+.BR DNSTRAF_SCORE ,
+.BR DNSTRAF_FIRST ,
+.BR DNSTRAF_LAST " and"
+.B DNSTRAF_ENDED
+(Unix times),
+.BR DNSTRAF_SUGGESTION ,
+.B DNSTRAF_HELD
+(repeats not reported since the last report) and
+.BR DNSTRAF_VERSION .
+Control characters in values are replaced with "?".
+.PP
+The command runs in the background with no input, its output thrown away.
+At most 4 run at a time; up to 200 more wait, and beyond that they are
+dropped. One still running after 30 seconds is killed. Capture never waits
+for a command. At exit,
+.B dnstraf
+gives waiting and running commands up to 10 seconds, then says on standard
+error how many failed or did not run.
+.PP
+Once a finding (kind and address or zone) has been reported as started, it
+starting again within 5 minutes is not reported, nor is its end; the next
+report for it gives the count in
+.BR DNSTRAF_HELD .
+The same applies to
+.BR \-\-syslog .
+With
+.BR \-r ,
+commands run for the findings in the file as it is replayed.
 .SH FILES
 The
 .B \-\-log
@@ -275,6 +375,9 @@ sudo dnstraf \-\-page stats
 sudo dnstraf \-\-page bytes \-\-save\-dir /root
 sudo dnstraf \-\-page abuse \-\-abuse qps=200
 sudo dnstraf \-\-json \-s 60 > dns.json
+sudo dnstraf \-\-metrics\-file /var/lib/prometheus/node\-exporter/dnstraf.prom
+sudo dnstraf \-\-dump \-\-metrics\-listen 9353 > /dev/null
+sudo dnstraf \-\-dump \-\-syslog \-\-on\-abuse "/usr/local/bin/page\-oncall \-\-dns" > /dev/null
 tcpdump \-w dns.pcap port 53; dnstraf \-r dns.pcap \-\-zones example.com
 .fi
 .SH AUTHOR

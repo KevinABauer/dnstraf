@@ -110,6 +110,14 @@ only.
   - a line per packet, with the response time;
   - an alert line as each abuse finding starts;
   - a summary with every total.
+- **Prometheus metrics** (`--metrics-file`, `--metrics-listen`): counters by
+  type, protocol and rcode, bandwidth in and out, response-time percentiles,
+  unanswered queries and active abuse findings, as a file for the node
+  exporter's textfile collector or over HTTP. No client addresses are exported.
+- **Abuse notifications** (`--on-abuse`, `--syslog`): run a command, or log
+  to syslog, when a finding starts or ends. The command runs without a shell,
+  with the details in `DNSTRAF_*` environment variables, and capture never
+  waits for it.
 - **Logging and replay:** a tab-separated log (`--log`) and **pcap replay**
   (`-r`) of `tcpdump -w` captures.
 - **Low overhead:** a classic BPF program in the kernel passes only port-53
@@ -159,6 +167,9 @@ sudo dnstraf --dump                   # one line per packet, totals on Ctrl-C
 sudo dnstraf --json -s 60 > dns.json  # JSON lines for a minute, then a JSON summary
 sudo dnstraf -l /var/log/dns.tsv      # also log every packet, tab-separated
 sudo dnstraf --abuse qps=200,window=30  # other abuse thresholds
+sudo dnstraf --metrics-file /var/lib/prometheus/node-exporter/dnstraf.prom
+sudo dnstraf --dump --metrics-listen 9353 > /dev/null   # http://127.0.0.1:9353/metrics
+sudo dnstraf --dump --syslog --on-abuse "/usr/local/bin/page-oncall --dns" > /dev/null
 dnstraf -r capture.pcap               # replay a capture (no root needed)
 dnstraf -r capture.pcap --zones example.com,example.net
 ```
@@ -191,6 +202,22 @@ A name outside the served zones is grouped by its last two labels (three under
 `nxdomain=50` with `unique=30`, and `refused=20`. Values must be finite and not
 negative, and `window` is whole seconds, at least 1.
 
+`--metrics-file PATH` writes the metrics every `--metrics-interval` seconds
+(10 by default), replacing the file in one step so a reader never sees half of
+it. `--metrics-listen [ADDR:]PORT` serves them at `/metrics`, on 127.0.0.1
+unless an address is given (`:PORT` for every IPv4 address, `[::1]:PORT` for
+IPv6). The endpoint has no authentication. Types and rcodes dnstraf has no name
+for are counted as `other`, so random values on the wire can't create endless
+label sets.
+
+`--on-abuse CMD` is split into words like a shell would, but run without one.
+It gets `DNSTRAF_EVENT` (`start` or `end`), `DNSTRAF_KIND`, `DNSTRAF_WHO`,
+`DNSTRAF_SEVERITY`, `DNSTRAF_EVIDENCE`, `DNSTRAF_SUGGESTION` and a few more
+(see the man page). At most 4 commands run at once and one still running after
+30 seconds is killed. A finding that starts again within 5 minutes of its last
+report isn't reported again (the next report counts the repeats), and the same
+holds for `--syslog`.
+
 Full option list: `dnstraf --help`, or `man dnstraf` after `make install`.
 
 ## How it works, briefly
@@ -211,13 +238,17 @@ Full option list: `dnstraf --help`, or `man dnstraf` after `make install`.
   captures: on a server, that's the time it took to answer.
 - **Abuse:** running totals per client and per zone over the window, checked
   once a second.
+- **Metrics and notifications:** the capture loop renders the metrics text on
+  its interval; the HTTP endpoint runs on its own thread and only hands out the
+  last rendering. Notification commands are started and reaped without waiting,
+  so neither can hold up capture.
 
 Details, limits and the design decisions are in [docs/design.md](docs/design.md).
 
 ## Tests
 
 ```sh
-python3 tests/dnstraf-test.py     # offline, any OS, no root: 117 checks
+python3 tests/dnstraf-test.py     # offline, any OS, no root: 187 checks
 sudo tests/dnstraf-live.sh        # on a Linux box with dig: 37 live checks
 ```
 
@@ -230,6 +261,9 @@ sudo tests/dnstraf-live.sh        # on a Linux box with dig: 37 live checks
   - bandwidth per query type against sums worked out independently, and
     saving a screen (never over an existing file or through a symlink);
   - the memory bounds;
+  - the metrics text (format, totals, label limits), the atomic file and the
+    HTTP endpoint; the abuse command (no shell, environment, limits, timeout)
+    and syslog rate limiting;
   - the BPF program, run through a small interpreter.
 - **Live suite:** captures real `dig` traffic, measures real response times,
   drives all five pages on a pseudo-terminal at 80×24 and 120×32, and presses

@@ -1016,7 +1016,8 @@ class Abuse:
         self.names = {}                  # zone -> {name: last second}, for unique counts
         self.active = collections.OrderedDict()   # (kind, who) -> finding dict
         self.ended = collections.deque(maxlen=50)
-        self.new = []                    # findings that just started, for --dump/--json
+        self.new = collections.deque(maxlen=1000)       # findings that just started, for --dump/--json
+        self.changes = collections.deque(maxlen=1000)   # ("start" or "end", finding), for --on-abuse/--syslog
         self.next_eval = None
 
     def add(self, ev, zone):
@@ -1094,11 +1095,13 @@ class Abuse:
                 f = {"kind": key[0], "who": key[1], "severity": self.SEVERITY[key[0]], "first": now}
                 self.active[key] = f
                 self.new.append(f)
+                self.changes.append(("start", f))
             f.update(evidence=evidence, score=score, last=now)
         for key in [k for k, f in self.active.items() if k not in hits and now - f["last"] > self.lim["window"]]:
             f = self.active.pop(key)
             f["ended"] = now
             self.ended.append(f)
+            self.changes.append(("end", f))
 
     def findings(self, include_info=True):
         order = {"high": 0, "medium": 1, "info": 2}
@@ -1473,6 +1476,346 @@ class Stats:
         return "\n".join(lines)
 
 
+# ------------------------------------------------------------------ metrics export
+
+KNOWN_TYPES = set(QTYPES.values()) | set(OPCODES.values()) | {NO_DNS}
+KNOWN_RCODES = set(RCODES.values())
+QUANTILES = (("0.5", "p50"), ("0.95", "p95"), ("0.99", "p99"))
+
+
+def _esc(v):
+    return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _num(v):
+    if isinstance(v, float) and not v.is_integer():
+        return repr(round(v, 9))
+    return "%d" % v
+
+
+def _fold(counter, known):
+    """Counter keyed (name, *rest) with unknown names merged into "other", so
+    random type or rcode values on the wire can't make unbounded label sets."""
+    out = collections.Counter()
+    for key, n in counter.items():
+        name, rest = (key[0], key[1:]) if isinstance(key, tuple) else (key, ())
+        out[(name if name in known else "other",) + rest] += n
+    return sorted(out.items())
+
+
+def metrics_text(stats, now):
+    """The counters in the Prometheus text exposition format (0.0.4). No client
+    addresses or names are exported; types and rcodes outside the known
+    lists are counted as "other"."""
+    lines = []
+
+    def family(name, kind, help_, samples, extra=()):
+        lines.append("# HELP dnstraf_%s %s" % (name, help_))
+        lines.append("# TYPE dnstraf_%s %s" % (name, kind))
+        for suffix, labels, value in [("", lab, v) for lab, v in samples] + list(extra):
+            lab = ",".join('%s="%s"' % (k, _esc(v)) for k, v in labels)
+            lines.append("dnstraf_%s%s%s %s" % (name, suffix, "{%s}" % lab if lab else "", _num(value)))
+
+    lat = stats.lat
+    family("info", "gauge", "dnstraf version.", [((("version", VERSION),), 1)])
+    family("start_time_seconds", "gauge", "When counting started (at start or the last reset), Unix time.",
+           [((), float(stats.started))])
+    family("queries_total", "counter", "Queries (opcode QUERY) by query type and protocol.",
+           [((("type", t), ("proto", p)), n) for (t, p), n in _fold(stats.queries, KNOWN_TYPES)])
+    family("responses_total", "counter", "Responses by return code and protocol.",
+           [((("rcode", r), ("proto", p)), n) for (r, p), n in _fold(stats.responses, KNOWN_RCODES)])
+    family("other_opcode_requests_total", "counter", "Requests with another opcode (NOTIFY, UPDATE, ...).",
+           [((("opcode", o),), n) for (o,), n in _fold(stats.opcodes, set(OPCODES.values()))])
+    family("tcp_connections_total", "counter", "TCP connections opened to the DNS port (SYNs seen).",
+           [((("proto", p),), stats.tcp_conns[p]) for p in PROTOS if p.startswith("TCP")])
+    family("tcp_retransmitted_segments_total", "counter", "TCP segments that only repeated data already seen.",
+           [((("proto", p),), stats.tcp_dups[p]) for p in PROTOS if p.startswith("TCP")])
+    family("undecoded_total", "counter", "DNS-port packets or TCP messages that did not decode.",
+           [((("proto", p),), stats.undecoded[p]) for p in PROTOS])
+    family("dnssec_ok_queries_total", "counter", "Queries with the DO bit set.", [((), stats.do)])
+    family("truncated_responses_total", "counter", "Responses with the TC bit set.", [((), stats.tc)])
+    family("wire_bytes_total", "counter", "IP bytes to (in) and from (out) the DNS port.",
+           [((("proto", p), ("direction", d)), stats.wire[(p, d)]) for p in PROTOS for d in ("in", "out")])
+    family("wire_packets_total", "counter", "IP packets to (in) and from (out) the DNS port.",
+           [((("proto", p), ("direction", d)), stats.packets[(p, d)]) for p in PROTOS for d in ("in", "out")])
+    family("type_bytes_total", "counter",
+           "IP bytes of the packets that carried each type's messages (" + NO_DNS + ": none).",
+           [((("type", t), ("direction", d)), n) for (t, d), n in _fold(stats.type_wire, KNOWN_TYPES)])
+    bi, bo = stats.bandwidth(10, now)
+    family("bandwidth_bits_per_second", "gauge", "Throughput over the last 10 complete seconds.",
+           [((("direction", "in"),), bi), ((("direction", "out"),), bo)])
+    family("queries_per_second", "gauge", "Query rate over the last 10 complete seconds.",
+           [((), stats.rate(10, now))])
+    rows, extra = [], []
+    for p in PROTOS:
+        if lat.count[p]:
+            st = lat.stats(p)
+            rows += [((("proto", p), ("quantile", q)), st[k]) for q, k in QUANTILES]
+            extra += [("_sum", (("proto", p),), float(lat.sum[p])), ("_count", (("proto", p),), lat.count[p])]
+    family("response_time_seconds", "summary",
+           "Query-to-response time at the capture point, since the start (quantiles run up to 12% high).",
+           rows, extra)
+    recent = lat.stats(window=60, now=now)
+    family("response_time_recent_seconds", "gauge", "Response-time percentiles over the last 60 complete seconds.",
+           [((("quantile", q),), recent[k]) for q, k in QUANTILES if recent[k] is not None])
+    family("unanswered_queries_total", "counter", "Queries that got no response within %g seconds." % lat.TIMEOUT,
+           [((("proto", p),), lat.unanswered[p]) for p in PROTOS])
+    family("pending_queries", "gauge", "Queries waiting for a response now.", [((), len(lat.pending))])
+    family("unmatched_responses_total", "counter", "Responses whose query was not seen.", [((), lat.unmatched)])
+    active = collections.Counter(f["kind"] for f in stats.abuse.findings())
+    family("abuse_findings", "gauge", "Abuse findings active now, by kind and severity.",
+           [((("kind", k), ("severity", sev)), active[k]) for k, sev in sorted(Abuse.SEVERITY.items())])
+    return "\n".join(lines) + "\n"
+
+
+def write_atomic(path, data):
+    """Replace PATH with DATA in one step (a temporary file in the same
+    directory, then rename), so a reader never sees half a file. The
+    temporary file is created with O_EXCL under a random name, and rename
+    replaces a symlink at PATH rather than following it."""
+    import tempfile
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".dnstraf-metrics.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def parse_listen(spec):
+    """--metrics-listen: PORT (on 127.0.0.1), ADDR:PORT, [ADDR6]:PORT, or :PORT (all addresses)."""
+    host, sep, port = spec.rpartition(":")
+    if not sep:
+        host = "127.0.0.1"
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        port = int(port)
+    except ValueError:
+        port = -1
+    if not 0 < port < 65536 or (":" in host and not spec.startswith("[")):
+        raise SystemExit("dnstraf: --metrics-listen %s: use PORT, ADDRESS:PORT or [IPv6]:PORT" % spec)
+    return host or "0.0.0.0", port
+
+
+class Metrics:
+    """--metrics-file and --metrics-listen. The capture loop renders the text
+    every INTERVAL seconds; the HTTP endpoint, on its own thread, only hands
+    out the last rendering, so a scrape never touches the counters and never
+    holds up capture."""
+
+    def __init__(self, path=None, listen=None, interval=10.0):
+        self.path, self.interval, self.next = path, interval, 0.0
+        self.body, self.error, self.server = b"", None, None
+        if listen:
+            self.server = self._serve(*parse_listen(listen))
+
+    def _serve(self, host, port):
+        import http.server
+        import threading
+        metrics = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 5
+            server_version, sys_version = "dnstraf/" + VERSION, ""
+
+            def do_GET(self):
+                if self.path.split("?")[0] not in ("/", "/metrics"):
+                    self.send_error(404)
+                    return
+                body = metrics.body
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        class Server(http.server.HTTPServer):
+            address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+        try:
+            srv = Server((host, port), Handler)
+        except OSError as e:
+            raise SystemExit("dnstraf: --metrics-listen %s:%d: %s" % (host, port, e.strerror))
+        threading.Thread(target=srv.serve_forever, name="metrics", daemon=True).start()
+        return srv
+
+    def tick(self, stats, now, force=False):
+        """Render and write when the interval is up (or FORCE). The first call,
+        at start, turns a bad --metrics-file into a usage error; a write that
+        fails later is remembered, retried next time and reported at exit."""
+        if not force and now < self.next:
+            return
+        first = not self.next
+        self.next = now + self.interval
+        self.body = metrics_text(stats, now).encode()
+        if self.path:
+            try:
+                write_atomic(self.path, self.body)
+                self.error = None
+            except OSError as e:
+                if first:
+                    raise SystemExit("dnstraf: --metrics-file %s: %s" % (self.path, e.strerror))
+                self.error = e.strerror
+
+    def close(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.error:
+            print("dnstraf: --metrics-file %s: %s" % (self.path, self.error), file=sys.stderr)
+
+
+# ------------------------------------------------------------------ abuse notifications
+
+def _env_text(v):
+    """Text safe to put in an environment variable: no NUL, no control characters."""
+    return "".join(c if " " <= c != "\x7f" else "?" for c in str(v))
+
+
+class Notifier:
+    """--on-abuse CMD and --syslog: tell something else when an abuse finding
+    starts or ends.
+
+    CMD is split like a shell would split it (shlex) but run without a shell,
+    so nothing in the details can be read as shell syntax; the details go in
+    DNSTRAF_* environment variables, never on the command line. Commands run
+    in the background with no input and output thrown away; at most
+    MAX_RUNNING at a time, the rest queue (at most MAX_QUEUE, then dropped
+    and counted), and one still running after TIMEOUT seconds is killed.
+    Nothing here waits for a command, so capture never stalls.
+
+    Repeats are limited per finding: once a finding (kind and who) has been
+    reported as started, the same finding starting again within HOLD
+    seconds is not reported, and neither is its end. The next report for it
+    says how many were held back."""
+
+    MAX_RUNNING, MAX_QUEUE, TIMEOUT, HOLD = 4, 200, 30.0, 300.0
+    PRIORITY = {"high": "LOG_WARNING", "medium": "LOG_NOTICE", "info": "LOG_INFO"}
+
+    def __init__(self, cmd=None, use_syslog=False):
+        import shlex
+        import shutil
+        self.argv, self.syslog = None, None
+        if cmd:
+            try:
+                self.argv = shlex.split(cmd)
+            except ValueError as e:
+                raise SystemExit("dnstraf: --on-abuse: %s" % e)
+            if not self.argv:
+                raise SystemExit("dnstraf: --on-abuse: no command given")
+            exe = shutil.which(self.argv[0])
+            if exe is None:
+                raise SystemExit("dnstraf: --on-abuse: %s: not found or not executable" % self.argv[0])
+            self.argv[0] = exe
+        if use_syslog:
+            import syslog
+            syslog.openlog("dnstraf", syslog.LOG_PID, syslog.LOG_DAEMON)
+            self.syslog = syslog
+        self.sent = {}                   # (kind, who) -> time its start was reported
+        self.held = collections.Counter()   # (kind, who) -> starts not reported since
+        self.skip = set()                # (kind, who) whose current start wasn't reported
+        self.queue = collections.deque()
+        self.running = []                # [(Popen, started)]
+        self.runs = self.dropped = self.failed = 0
+        self.last_error = None
+
+    def handle(self, changes, now):
+        """Report the (event, finding) pairs in CHANGES, a deque it empties."""
+        while changes:
+            event, f = changes.popleft()
+            key = (f["kind"], f["who"])
+            if event == "start":
+                if now - self.sent.get(key, -1e18) < self.HOLD:
+                    self.held[key] += 1
+                    self.skip.add(key)
+                    continue
+                self.skip.discard(key)
+                self.sent[key] = now
+                if len(self.sent) > 10000:      # forget the oldest
+                    for k in list(self.sent)[:1000]:
+                        del self.sent[k]
+            elif key in self.skip:
+                self.skip.discard(key)
+                continue
+            self._report(event, f, self.held.pop(key, 0))
+        self.tick()
+
+    def _report(self, event, f, held):
+        if self.syslog is not None:
+            msg = "abuse %s: %s %s (%s): %s" % (event, f["kind"], f["who"], f["severity"], f.get("evidence", ""))
+            if held:
+                msg += " [%d repeats not reported]" % held
+            self.syslog.syslog(getattr(self.syslog, self.PRIORITY[f["severity"]]), _env_text(msg))
+        if self.argv is None:
+            return
+        env = dict(os.environ)
+        env.update({"DNSTRAF_EVENT": event, "DNSTRAF_KIND": f["kind"], "DNSTRAF_WHO": f["who"],
+                    "DNSTRAF_SEVERITY": f["severity"], "DNSTRAF_EVIDENCE": f.get("evidence", ""),
+                    "DNSTRAF_SCORE": f.get("score", 0), "DNSTRAF_FIRST": "%.3f" % f["first"],
+                    "DNSTRAF_LAST": "%.3f" % f.get("last", f["first"]),
+                    "DNSTRAF_ENDED": "%.3f" % f["ended"] if "ended" in f else "",
+                    "DNSTRAF_SUGGESTION": Abuse.suggestion(f), "DNSTRAF_HELD": held,
+                    "DNSTRAF_VERSION": VERSION})
+        env = {k: _env_text(v) for k, v in env.items()}
+        if len(self.queue) >= self.MAX_QUEUE:
+            self.dropped += 1
+        else:
+            self.queue.append(env)
+
+    def tick(self, now=None):
+        """Reap finished commands, kill overdue ones, start queued ones."""
+        import subprocess
+        mono = time.monotonic()
+        still = []
+        for proc, started in self.running:
+            rc = proc.poll()
+            if rc is None and mono - started > self.TIMEOUT:
+                proc.kill()
+                rc = proc.wait()
+                self.last_error = "killed after %g seconds" % self.TIMEOUT
+            if rc is None:
+                still.append((proc, started))
+            elif rc != 0:
+                self.failed += 1
+                self.last_error = self.last_error if rc < 0 else "exit status %d" % rc
+        self.running = still
+        while self.queue and len(self.running) < self.MAX_RUNNING:
+            env = self.queue.popleft()
+            try:
+                proc = subprocess.Popen(self.argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+            except OSError as e:
+                self.failed += 1
+                self.last_error = e.strerror
+                continue
+            self.runs += 1
+            self.running.append((proc, time.monotonic()))
+
+    def close(self, wait=10.0):
+        """At exit: give queued and running commands up to WAIT seconds, then
+        say what didn't run or failed."""
+        end = time.monotonic() + wait
+        while (self.queue or self.running) and time.monotonic() < end:
+            self.tick()
+            time.sleep(0.02)
+        left = len(self.queue) + self.dropped
+        if self.argv is not None and (self.failed or left or self.running):
+            print("dnstraf: --on-abuse: %d run, %d failed%s%s%s" % (
+                self.runs, self.failed, ", %d not run" % left if left else "",
+                ", %d still running" % len(self.running) if self.running else "",
+                " (last: %s)" % self.last_error if self.last_error else ""), file=sys.stderr)
+
+
 # ------------------------------------------------------------------ engine
 
 class Stop(Exception):
@@ -1484,9 +1827,25 @@ def _stop(*_):
 
 
 class Engine:
-    def __init__(self, stats, port, log=None, keep=None):
+    def __init__(self, stats, port, log=None, keep=None, metrics=None, notifier=None):
         self.stats, self.port, self.log, self.keep = stats, port, log, keep
+        self.metrics, self.notifier = metrics, notifier
         self.tcp = TcpStreams(port)
+
+    def tick(self, now, force=False):
+        """The periodic work outside packet handling: metrics, notifications."""
+        if self.notifier is not None:
+            self.notifier.handle(self.stats.abuse.changes, now)
+        if self.metrics is not None:
+            self.metrics.tick(self.stats, now, force)
+
+    def close(self, now):
+        """At exit, after finish() and the last abuse evaluation."""
+        self.tick(now, force=True)
+        if self.metrics is not None:
+            self.metrics.close()
+        if self.notifier is not None:
+            self.notifier.close()
 
     def feed(self, ts, pkt):
         """Count one packet. Returns the Events it completed: none, one, or
@@ -1525,6 +1884,8 @@ class Engine:
             if self.log:
                 self.log.write(tsv(r) + "\n")
             events.append(r)
+        if self.notifier is not None and self.stats.abuse.changes:
+            self.notifier.handle(self.stats.abuse.changes, ts if ts is not None else time.time())
         return events
 
 
@@ -1569,7 +1930,7 @@ def run_dump(args, source, engine):
             else:
                 print("ALERT %s %s %s: %s" % (f["severity"].upper(), f["kind"], f["who"], f["evidence"]),
                       flush=not args.pcap)
-        del ab.new[:]
+        ab.new.clear()
 
     def emit(events):
         nonlocal count
@@ -1597,6 +1958,7 @@ def run_dump(args, source, engine):
                 if select.select([source], [], [], wait)[0]:
                     if any(emit(engine.feed(ts, pkt)) for ts, pkt in source.read()):
                         break
+                engine.tick(time.time())
                 if deadline is not None and time.time() >= deadline:
                     break
     except (KeyboardInterrupt, Stop):
@@ -1605,6 +1967,7 @@ def run_dump(args, source, engine):
     if engine.stats.last_ts is not None:          # the last partial second counts too
         engine.stats.abuse.evaluate(engine.stats.last_ts)
         alerts()
+    engine.close(engine.stats.last_ts + 1 if args.pcap and engine.stats.last_ts else time.time())
     if args.json:
         print(json.dumps({"summary": engine.stats.summary()}))
     else:
@@ -2310,6 +2673,7 @@ def run_ui(scr, args, source, engine, where):
         if source is not None and source in ready:
             for ts, pkt in source.read():
                 engine.feed(ts, pkt)
+        engine.tick(disp.now())
         while True:
             ch = scr.getch()
             if ch == -1:
@@ -2359,6 +2723,17 @@ def parse_args(argv):
     p.add_argument("--save-dir", metavar="DIR", default=".",
                    help="where F2 saves the screen, as dnstraf-PAGE-DATE-TIME.txt (default: the current directory)")
     p.add_argument("--interval", type=float, default=0.5, help="screen refresh in seconds (default 0.5)")
+    p.add_argument("--metrics-file", metavar="PATH",
+                   help="write Prometheus metrics to PATH (replaced in one step), e.g. for the node exporter's "
+                        "textfile collector")
+    p.add_argument("--metrics-listen", metavar="[ADDR:]PORT",
+                   help="serve Prometheus metrics over HTTP at /metrics (PORT alone: on 127.0.0.1)")
+    p.add_argument("--metrics-interval", metavar="SECONDS", type=float, default=10.0,
+                   help="how often the metrics are brought up to date (default 10)")
+    p.add_argument("--on-abuse", metavar="CMD",
+                   help="run CMD, without a shell, when an abuse finding starts or ends; "
+                        "the details are in DNSTRAF_* environment variables")
+    p.add_argument("--syslog", action="store_true", help="log abuse findings starting and ending to syslog")
     p.add_argument("--snapshot", metavar="FILE", help=argparse.SUPPRESS)       # test aid: save the screen
     p.add_argument("--snapshot-after", type=float, default=3.0, help=argparse.SUPPRESS)
     p.add_argument("--version", action="version", version="dnstraf %s (%s)" % (VERSION, RELEASED))
@@ -2374,6 +2749,11 @@ def main(argv=None):
     if args.pcap == "-" and not (args.dump or args.json):
         raise SystemExit("dnstraf: reading a pcap from stdin works only with --dump or --json")
     limits = parse_abuse(args.abuse)          # before opening anything: a bad value is a usage error
+    if not args.metrics_interval > 0 or not math.isfinite(args.metrics_interval):
+        raise SystemExit("dnstraf: --metrics-interval must be more than 0 seconds")
+    if args.metrics_listen:
+        parse_listen(args.metrics_listen)
+    notifier = Notifier(args.on_abuse, args.syslog) if (args.on_abuse or args.syslog) else None
     if args.pcap:
         source, where = PcapSource(args.pcap), os.path.basename(args.pcap)
     else:
@@ -2391,13 +2771,18 @@ def main(argv=None):
         zones = load_zones(args.zones)
     except OSError as e:
         raise SystemExit("dnstraf: --zones %s: %s" % (args.zones, e.strerror))
-    engine = Engine(Stats(ZoneMap(zones), limits), args.port, log)
+    metrics = None
+    if args.metrics_file or args.metrics_listen:
+        metrics = Metrics(args.metrics_file, args.metrics_listen, args.metrics_interval)
+    engine = Engine(Stats(ZoneMap(zones), limits), args.port, log, metrics=metrics, notifier=notifier)
+    engine.tick(time.time(), force=True)      # the first metrics write: a bad path is a usage error
     signal.signal(signal.SIGTERM, _stop)
     if args.dump or args.json:
         try:
             run_dump(args, source, engine)
         except BrokenPipeError:       # the reader went away (| head): stop quietly
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())   # nothing left to flush at exit
+            engine.close(time.time())
             return 1
         return 0
     import curses
@@ -2408,6 +2793,7 @@ def main(argv=None):
     engine.finish()
     if engine.stats.last_ts is not None:
         engine.stats.abuse.evaluate(engine.stats.last_ts if args.pcap else time.time())
+    engine.close(engine.stats.last_ts + 1 if args.pcap and engine.stats.last_ts else time.time())
     if not args.snapshot:
         print(engine.stats.summary_text())
     return 0
