@@ -6,6 +6,56 @@ All notable changes to dnstraf. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+
+### Added
+- **TCP stream reassembly:** DNS over TCP is reassembled per connection, so
+  several messages in one segment, a message split over several segments
+  (zone transfers, large DNSSEC answers) and out-of-order segments all decode.
+  Retransmitted segments count once, as "TCP retransmitted" in the summaries.
+  Memory stays bounded (20,000 streams, 16 MiB buffered, idle streams
+  forgotten after 60 seconds); a stream picked up mid-message resynchronises
+  at the next message that looks like one.
+- **Prometheus metrics:** `--metrics-file PATH` writes them every
+  `--metrics-interval` seconds (default 10), replacing the file in one step,
+  for the node exporter's textfile collector; `--metrics-listen [ADDR:]PORT`
+  serves them over HTTP at `/metrics` (127.0.0.1 unless an address is given).
+  Counters by type, rcode, protocol and direction, bandwidth and query rate,
+  response-time percentiles, unanswered queries and active abuse findings by
+  kind and severity. Unknown types and rcodes count as `other`; no client
+  addresses are exported.
+- **Abuse notifications:** `--on-abuse CMD` runs a command when a finding
+  starts or ends, without a shell, with the details in `DNSTRAF_*`
+  environment variables. Capture never waits for it: at most 4 run at once and
+  one running past 30 seconds is killed. `--syslog` logs the same events. A
+  finding that restarts within 5 minutes of its last report isn't reported
+  again; the next report counts the repeats.
+
+### Fixed
+- `--abuse window=0` crashed with a division by zero on the first packet;
+  `--abuse` values that are NaN, infinite or negative were accepted and
+  silently turned a check off. Both are now refused with a message, before
+  anything is opened.
+- A TCP header claiming fewer than 20 bytes was decoded from inside the
+  header; it now counts as undecoded.
+- `--seconds` was ignored with `--pcap`; it now stops after that much capture
+  time.
+- A response with no question (some FORMERR answers) was never paired with
+  its query; it now pairs on addresses, ports and message ID.
+- A missing `--pcap` file or an unwritable `--log` file gave a traceback
+  instead of a message.
+- `--dump | head` ended with a BrokenPipeError traceback; it now exits quietly.
+- With source and destination port both 53 (server to server), every packet
+  counted as "out"; the QR bit now decides the direction.
+- The list of new abuse findings kept for `--dump` grew without limit in the
+  live display.
+
+### Changed
+- TCP segments that carry no DNS of their own (handshakes, bare ACKs) still
+  count as "(no DNS)" bandwidth; the bytes of a message split over several
+  segments now count under its type.
+- README: the smallest terminal is 72×20, as the code has it.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
@@ -96,7 +146,8 @@ All notable changes to dnstraf. The format follows
   - `--dump`, `--json`, `--log` and pcap replay;
   - in-kernel classic BPF filter.
 
-[Unreleased]: https://github.com/KevinABauer/dnstraf/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/KevinABauer/dnstraf/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/KevinABauer/dnstraf/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/KevinABauer/dnstraf/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/KevinABauer/dnstraf/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/KevinABauer/dnstraf/releases/tag/v0.2.0
