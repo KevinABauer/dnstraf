@@ -1315,7 +1315,11 @@ def run_dump(args, source, engine):
 
     try:
         if isinstance(source, PcapSource):
+            first = None
             for ts, pkt in source.packets():
+                first = ts if first is None else first
+                if args.seconds and ts - first >= args.seconds:
+                    break                 # capture time: the first n seconds of the file
                 if emit(engine.feed(ts, pkt)):
                     break
         else:
@@ -2069,7 +2073,8 @@ def parse_args(argv):
     p.add_argument("-d", "--dump", action="store_true", help="print one line per packet instead of the display")
     p.add_argument("-j", "--json", action="store_true", help="like --dump, as JSON lines, then a JSON summary")
     p.add_argument("-c", "--count", type=int, default=0, help="with --dump: stop after N packets")
-    p.add_argument("-s", "--seconds", type=float, default=0, help="with --dump: stop after N seconds")
+    p.add_argument("-s", "--seconds", type=float, default=0,
+                   help="with --dump: stop after N seconds (of capture time with --pcap)")
     p.add_argument("-l", "--log", metavar="FILE", help="also append every packet to FILE, tab-separated")
     p.add_argument("-f", "--filter", metavar="TEXT", help="start with the live list filtered (as with /)")
     p.add_argument("-a", "--abuse", metavar="K=V,...", default="",

@@ -624,5 +624,12 @@ rc, ev, s, err = run_tool(bad_tcp)
 check("TCP data offset 0: no event, counted as undecoded", (0, [], 0, {"TCP4": 1}),
       (rc, ev, s["total_queries"], s["undecoded"]))
 
+# L2: --seconds counts capture time when replaying a pcap
+rc, ev, s, err = run_tool(lp, "--zones", "none", "--seconds", "1")
+check("--pcap --seconds 1 stops after the first second of capture time", (0, 8, 8),
+      (rc, len(ev), sum(1 for _ts, _f in lat_frames if _ts - lat_frames[0][0] < 1)))
+rc, ev, s, err = run_tool(lp, "--zones", "none", "--seconds", "2.0105")
+check("--pcap --seconds 2.0105 keeps the packets before that point", 12, len(ev))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
