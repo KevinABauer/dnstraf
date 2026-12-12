@@ -135,17 +135,20 @@ On a Debian or Ubuntu machine with your GPG key:
 
 ```
 sudo apt install devscripts debhelper dh-python dput-ng lintian
-curl -LO https://github.com/KevinABauer/dnstraf/releases/download/v0.5.1/dnstraf-0.5.1.tar.gz
-cp dnstraf-0.5.1.tar.gz dnstraf_0.5.1.orig.tar.gz
+git clone https://github.com/KevinABauer/dnstraf dnstraf-git
+curl -L -o dnstraf_0.5.1.orig.tar.gz https://github.com/KevinABauer/dnstraf/archive/refs/tags/v0.5.1.tar.gz
 tar xzf dnstraf_0.5.1.orig.tar.gz
+cp -r dnstraf-git/debian dnstraf-0.5.1/
 cd dnstraf-0.5.1
 debuild -S -sa -k<your-key-id>
 cd .. && lintian -I --pedantic dnstraf_0.5.1-1_source.changes
 dput mentors dnstraf_0.5.1-1_source.changes
 ```
 
-From 0.5.1 on, the tarball's `debian/` is the same as master's (ITP number,
-fixed autopkgtest, the sponsor's review points), so either works.
+The orig is GitHub's tag tarball, the same file `debian/watch` fetches.
+From 0.5.2 on, release tarballs leave `debian/` out (`export-ignore` in
+`.gitattributes`), as the sponsor asked: take `debian/` from master or from
+the mentors upload.
 Register at https://mentors.debian.net first and upload your GPG key there.
 The page it gives you lists the package and its lintian results.
 
