@@ -597,5 +597,21 @@ check("BPF: --port 5353 accepts 5353 and drops 53", (True, False),
        bpf_run(dt.bpf_assemble(dt.bpf_program(5353)), U(C4, 1, S4, 53, b"x" * 20)) > 0))
 check("BPF: program fits the kernel limit", True, len(prog) < 4096)
 
+# ------------------------------------------------------------ review fixes (0.5.0)
+
+# M1, L4: --abuse values that would crash the window or switch a check off are refused
+for spec, msg in (("window=0", "at least 1 second"), ("window=0.5", "at least 1 second"),
+                  ("window=-5", "0 or more"), ("window=inf", "0 or more"), ("qps=nan", "0 or more"),
+                  ("amplify=inf", "0 or more"), ("any=-1", "0 or more"), ("qps=abc", "needs a number")):
+    p = subprocess.run([sys.executable, TOOL, "--pcap", ap, "--dump", "--abuse", spec], capture_output=True, text=True)
+    check("--abuse %s is refused with a message, no traceback" % spec, (1, True, False),
+          (p.returncode, msg in p.stderr, "Traceback" in p.stderr))
+check("--abuse window=1.5 is accepted (whole seconds)", 1, dt.parse_abuse("window=1.5")["window"])
+rc, _ev, s, err = run_tool(ap, "--zones", "example.com", "--abuse", "window=1")
+check("--abuse window=1 runs the abuse scenario cleanly", (0, ""), (rc, err.strip()))
+ab = dt.Abuse(dict(dt.ABUSE_DEFAULTS, window=0))     # built directly, past parse_abuse()
+ab.add(dt.Event(T0, "UDP4", C4, 1000, S4, 53, False, 0, 1, "x.example", 0, 30, (), 1), ("example", False))
+check("Abuse with window 0 from another caller still adds without an IndexError", 1, ab.clients.span)
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

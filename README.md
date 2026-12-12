@@ -187,7 +187,8 @@ A name outside the served zones is grouped by its last two labels (three under
 
 `--abuse` overrides the detection thresholds. Defaults: `window=60` (seconds),
 `amplify=15` (bytes out/in) with `amplify_bytes=102400`, `any=20`, `qps=50`,
-`nxdomain=50` with `unique=30`, and `refused=20`.
+`nxdomain=50` with `unique=30`, and `refused=20`. Values must be finite and not
+negative, and `window` is whole seconds, at least 1.
 
 Full option list: `dnstraf --help`, or `man dnstraf` after `make install`.
 

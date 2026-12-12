@@ -127,6 +127,9 @@ Abuse detection thresholds. Defaults:
 .BR unique =30
 and
 .BR refused =20.
+Values must be finite and not negative;
+.B window
+is whole seconds, at least 1.
 .TP
 .BR \-\-page " " monitor | stats | bytes | latency | abuse
 Start on this page.
