@@ -1804,7 +1804,7 @@ class Display:
 
     # -- response-time page
     def draw_latency(self, y, x, h, w):
-        st, now, lat = self.stats, self.now(), self.stats.lat
+        now, lat = self.now(), self.stats.lat
         th = min(10, h - 8)
         self.frame(y, x, th, w, "Response times (query to response, at this capture point)")
         inner = w - 2
@@ -1854,7 +1854,7 @@ class Display:
             self.put(y + 1, x + 1, "  no answered queries yet", self.a["resp"], inner)
             return
         cw = min(24, max(len(r[3]) for r in rows)) if wide else 0     # one client width for every row
-        for i, (sec, ts, p, client, qtype, qname, rc) in enumerate(rows):
+        for i, (sec, _ts, p, client, qtype, qname, rc) in enumerate(rows):
             left = "%7s %-4s %-6s " % (fmt_ms(sec), p, qtype[:6])
             if len(client) > cw:
                 client = "~" + client[-(cw - 1):]

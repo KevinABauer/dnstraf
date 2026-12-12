@@ -122,7 +122,8 @@ only.
 - Python 3.8 or later with the standard `curses` module (most distributions'
   `python3` has it).
 - root, or `CAP_NET_RAW`.
-- A terminal of at least 80×24. Wider screens show more columns.
+- A terminal of at least 72×20 (a smaller one gets a message instead of the
+  display). Wider screens show more columns.
 
 It works with any DNS server software: it watches the wire, not the daemon.
 Tested with PowerDNS Authoritative 5.0 on AlmaLinux 10 (Python 3.12).
