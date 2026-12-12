@@ -415,6 +415,8 @@ def parse_ip(pkt, ts, port=53):
         if port not in (sport, dport):
             return None
         kind = "TCP" + fam
+        if l4[12] >> 4 < 5:          # a data offset under 5 words would read the header as DNS
+            return ("bad", kind)
         payload = l4[(l4[12] >> 4) * 4:]
         if not payload:
             syn_only = l4[13] & 0x12 == 0x02

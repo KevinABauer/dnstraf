@@ -613,5 +613,16 @@ ab = dt.Abuse(dict(dt.ABUSE_DEFAULTS, window=0))     # built directly, past pars
 ab.add(dt.Event(T0, "UDP4", C4, 1000, S4, 53, False, 0, 1, "x.example", 0, 30, (), 1), ("example", False))
 check("Abuse with window 0 from another caller still adds without an IndexError", 1, ab.clients.span)
 
+# L1: a TCP data offset under 5 is not DNS, and the header must not be read as a query
+seg = bytearray(tcp(40000, 53, query("example.com", 1)))
+seg[4:12] = bytes(8)                            # seq and ack 0: read as flags 0 and QDCOUNT 0
+seg[12] = 0                                     # data offset 0
+bad_tcp = os.path.join(tmp, "tcp-doff0.pcap")
+with open(bad_tcp, "wb") as f:
+    f.write(pcap(101, [ip4(C4, S4, 6, bytes(seg))]))
+rc, ev, s, err = run_tool(bad_tcp)
+check("TCP data offset 0: no event, counted as undecoded", (0, [], 0, {"TCP4": 1}),
+      (rc, ev, s["total_queries"], s["undecoded"]))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
