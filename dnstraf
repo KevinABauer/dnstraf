@@ -209,7 +209,9 @@ def load_zones(spec):
 def wire_info(pkt, port):
     """(protocol, direction, IP length) for a UDP or TCP packet to or from PORT,
     else None. Direction "in" is towards PORT (what clients send the server),
-    "out" is from PORT. Every such packet counts, including bare TCP ACKs."""
+    "out" is from PORT. Every such packet counts, including bare TCP ACKs.
+    When both ports are PORT (server to server), the DNS header's QR bit
+    decides: a response is "out"; a packet with no header to read is "in"."""
     if len(pkt) < 20:
         return None
     ver = pkt[0] >> 4
@@ -234,6 +236,13 @@ def wire_info(pkt, port):
         return None
     sport, dport = struct.unpack("!HH", pkt[off:off + 4])
     kind = ("UDP" if proto == 17 else "TCP") + fam
+    if sport == dport == port:
+        if proto == 17:
+            flags = off + 8 + 2
+        else:
+            doff = (pkt[off + 12] >> 4) * 4 if off + 13 <= len(pkt) else 0
+            flags = off + doff + 2 + 2 if doff >= 20 else len(pkt)   # past the length prefix
+        return kind, "out" if flags < len(pkt) and pkt[flags] & 0x80 else "in", size
     if dport == port:
         return kind, "in", size
     if sport == port:

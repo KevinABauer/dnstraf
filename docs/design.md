@@ -54,6 +54,10 @@ How dnstraf works, where its limits are, and why it is built the way it is.
   Bare TCP ACKs, handshakes and FINs count too: they're real bandwidth.
   - "In" means towards the DNS port, which on a server is what clients send.
   - "Out" means from the port.
+  - When both ports are the DNS port (server-to-server traffic such as
+    NOTIFY, forwarding or zone transfers from port 53), the QR bit in the DNS
+    header decides: a response is "out", a query "in". A packet with no DNS
+    header to read there (a bare ACK, a continuation segment) counts as "in".
   - The peak is the best complete second since the start (or the last reset).
 - **Bandwidth by type:** `Engine.feed()` has both the packet's IP length and
   its decoded message, so the whole IP length counts under the message's type

@@ -188,7 +188,8 @@ is not followed.
 .B Bandwidth
 counts every UDP or TCP packet to or from the DNS port by its IP length, bare TCP
 acknowledgements included. "In" is traffic towards the port (what clients send a
-server), "out" is traffic from it. Rates cover the last 1, 10 and 60 complete
+server), "out" is traffic from it. When both ports are the DNS port, a response counts as
+"out" and anything else as "in". Rates cover the last 1, 10 and 60 complete
 seconds; the peak is the best complete second.
 .PP
 .B Top 5 requested zones

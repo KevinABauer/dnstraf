@@ -666,5 +666,22 @@ p = subprocess.run("%s %s --pcap %s --dump | head -1" % (sys.executable, TOOL, a
                    capture_output=True, text=True)
 check("--dump | head -1: one line, nothing on standard error", (1, ""), (len(p.stdout.splitlines()), p.stderr))
 
+# L7: server to server on port 53 at both ends: the QR bit gives the direction
+both = [U(S4, 53, "198.51.100.7", 53, query("example.com", 6)),
+        U("198.51.100.7", 53, S4, 53, response("example.com", 6)),
+        T(S4, 53, "198.51.100.7", 53, query("example.com", 252)),
+        T("198.51.100.7", 53, S4, 53, response("example.com", 252))]
+check("both ports 53: queries count in, responses out (UDP and TCP)",
+      [("UDP4", "in"), ("UDP4", "out"), ("TCP4", "in"), ("TCP4", "out")],
+      [dt.wire_info(p_, 53)[:2] for p_ in both])
+check("both ports 53, no DNS header to read (bare ACK): in", "in",
+      dt.wire_info(T(S4, 53, "198.51.100.7", 53, flags=0x10), 53)[1])
+bp = os.path.join(tmp, "both53.pcap")
+with open(bp, "wb") as f:
+    f.write(pcap(101, both[:2]))
+s = run_tool(bp)[2]["bandwidth"]
+check("both ports 53: the summary splits the exchange in and out", (1, 1),
+      (s["to_port"]["packets"], s["from_port"]["packets"]))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
