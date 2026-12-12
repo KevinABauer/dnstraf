@@ -24,11 +24,27 @@ How dnstraf works, where its limits are, and why it is built the way it is.
 ## Decoding
 
 - **UDP:** one datagram is one DNS message.
-- **TCP:**
-  - Each segment that starts with a DNS length prefix is decoded.
-  - A SYN to the port counts as a new TCP connection.
-  - Segments that continue an earlier message (large AXFRs) count as
-    "undecoded". There is no stream reassembly.
+- **TCP:** streams are reassembled per connection and direction
+  (`TcpStreams`), so pipelined messages, length prefixes split from their
+  message, and messages spread over many segments (large DNSSEC answers,
+  AXFR/IXFR) all decode, and a retransmitted segment counts once.
+  - A SYN to the port counts as a new TCP connection. A SYN or SYN-ACK puts
+    its direction in step with the sequence numbers.
+  - A stream picked up mid-connection (dnstraf started after the handshake)
+    gets in step at the first segment that plausibly starts a message: a
+    length of 12 or more, a known opcode, at most one question, and a message
+    that parses if it is all there. Segments before that count as undecoded.
+  - Data ahead of a gap waits for the gap to fill. If it doesn't fill within
+    5 seconds, or more than 64 KiB (64 segments) waits, the partial message
+    counts as undecoded and the stream gets back in step as above.
+  - A segment that only repeats data already seen counts as retransmitted
+    (`tcp_retransmitted` in the JSON summary), not as DNS.
+  - A message still incomplete when the stream ends (FIN, RST, 60 seconds idle,
+    or the end of the capture) counts as undecoded.
+  - Bounded memory: at most 20,000 directions and 16 MiB buffered in all;
+    past either, the idlest direction goes first.
+  - A message's time is when its last byte arrived, so a TCP response time
+    runs from the complete query to the complete response.
 - **The message:**
   - The header gives QR, opcode, rcode and the `aa` `tc` `rd` flags.
   - The question gives the name and type.
@@ -61,10 +77,13 @@ How dnstraf works, where its limits are, and why it is built the way it is.
   - The peak is the best complete second since the start (or the last reset).
 - **Bandwidth by type:** `Engine.feed()` has both the packet's IP length and
   its decoded message, so the whole IP length counts under the message's type
-  (or opcode). A packet carries at most one counted message (TCP: the first one
-  in the segment), so nothing is counted twice.
-  - What no message accounts for (handshakes, bare ACKs, continuation
-    segments, undecodable packets) is the port total minus the typed rows,
+  (or opcode). A packet counts under at most one message, so nothing is counted
+  twice. For TCP, the segments that carried a message count under it when the
+  segment that completes it arrives; a segment that completes several counts
+  under the first.
+  - What no message accounts for (handshakes, bare ACKs, retransmissions,
+    segments of messages that never completed, undecodable packets) is the
+    port total minus the typed rows,
     shown as "(no DNS)". The rows always add up to the statistics page.
   - "Raw" means headers included: a 40-byte A query is a 68-byte IPv4 packet.
     That's what a link and a rate limit see.
@@ -160,9 +179,9 @@ How dnstraf works, where its limits are, and why it is built the way it is.
   day 2020 default) produce neither.
 - **IPv4 fragments:** later IPv4 fragments are dropped. The first fragment is
   decoded as far as it goes.
-- **TCP:** no stream reassembly (see Decoding).
-- **Response times over TCP** cover the query segment to the response
-  segment, not the handshake.
+- **TCP:** a stream picked up mid-message, or one that lost a segment at the
+  capture point, loses that message (see Decoding). A TCP response time covers
+  the complete query to the complete response, not the handshake.
 - **Abuse checks are heuristics.** Thresholds suit an authoritative server
   with modest traffic. A large resolver farm (say a public resolver's egress
   addresses) can pass `qps` legitimately: raise it with `--abuse`.

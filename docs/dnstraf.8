@@ -184,6 +184,15 @@ in the
 directory, line-drawing characters included. The status bar shows the file
 name. An existing file is never overwritten, and a symbolic link in its place
 is not followed.
+.SH TCP
+DNS over TCP is reassembled per connection and direction: pipelined messages,
+split length prefixes and messages spread over many segments (zone transfers,
+large DNSSEC answers) decode, and retransmitted segments count once. A stream
+picked up mid-connection starts at the first segment that looks like the start
+of a message. A message that never completes (lost segment, connection reset,
+end of capture) counts as undecoded. The segments that carried a message count
+under its type on the bandwidth-by-type page, and its response time runs from
+the complete query to the complete response.
 .SH STATISTICS PAGE
 .B Bandwidth
 counts every UDP or TCP packet to or from the DNS port by its IP length, bare TCP
@@ -203,8 +212,8 @@ message's query type (NOTIFY and UPDATE under their opcode): "in" is towards the
 DNS port, "out" from it.
 .B Out/in
 is bytes out per byte in, which shows the types that amplify. Packets with no
-DNS question to name (TCP handshakes, bare acknowledgements, continuation
-segments, undecodable packets) are counted as
+DNS question to name (TCP handshakes, bare acknowledgements, retransmissions,
+undecodable packets) are counted as
 .BR "(no DNS)" ,
 so the rows add up to the port totals of the statistics page.
 .PP

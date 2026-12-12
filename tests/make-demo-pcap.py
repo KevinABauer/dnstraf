@@ -73,9 +73,9 @@ def udp(src, sport, dst, dport, payload):
     return ip(src, dst, 17, struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload)
 
 
-def tcp(src, sport, dst, dport, payload=b"", flags=0x18):
+def tcp(src, sport, dst, dport, payload=b"", flags=0x18, seq=1):
     data = struct.pack("!H", len(payload)) + payload if payload else b""
-    return ip(src, dst, 6, struct.pack("!HHIIBBHHH", sport, dport, 1, 1, 5 << 4, flags, 65535, 0, 0) + data)
+    return ip(src, dst, 6, struct.pack("!HHIIBBHHH", sport, dport, seq, 1, 5 << 4, flags, 65535, 0, 0) + data)
 
 
 def exchange(rng, t, frames):
@@ -103,12 +103,13 @@ def exchange(rng, t, frames):
     rtt = (rng.lognormvariate(-8.3, 0.45) if roll < 0.93 else rng.uniform(0.002, 0.02) if roll < 0.99
            else rng.uniform(0.04, 0.15))
     if qtype in ("DNSKEY", "ANY") or rng.random() < 0.04:     # some go over TCP
-        frames += [(t, tcp(client, sport, server, 53, flags=0x02)),
-                   (t + 0.0001, tcp(server, 53, client, sport, flags=0x12)),
-                   (t + 0.0002, tcp(client, sport, server, 53, flags=0x10)),
-                   (t + 0.0003, tcp(client, sport, server, 53, q)),
-                   (t + 0.0003 + rtt, tcp(server, 53, client, sport, r)),
-                   (t + 0.0004 + rtt, tcp(client, sport, server, 53, flags=0x11))]
+        c, s = 1000, 5000                     # initial sequence numbers: dnstraf reassembles streams
+        frames += [(t, tcp(client, sport, server, 53, flags=0x02, seq=c)),
+                   (t + 0.0001, tcp(server, 53, client, sport, flags=0x12, seq=s)),
+                   (t + 0.0002, tcp(client, sport, server, 53, flags=0x10, seq=c + 1)),
+                   (t + 0.0003, tcp(client, sport, server, 53, q, seq=c + 1)),
+                   (t + 0.0003 + rtt, tcp(server, 53, client, sport, r, seq=s + 1)),
+                   (t + 0.0004 + rtt, tcp(client, sport, server, 53, flags=0x11, seq=c + 3 + len(q)))]
     else:
         frames += [(t, udp(client, sport, server, 53, q)), (t + rtt, udp(server, 53, client, sport, r))]
 

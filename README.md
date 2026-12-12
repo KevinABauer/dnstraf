@@ -82,7 +82,7 @@ only.
   - **Right now:** queries per second and bit/s in and out per type over the
     last 10 seconds, the best second each type has had, and a bar per type.
   - **Raw:** whole IP packets, headers included. Packets with no DNS question
-    (TCP handshakes, bare ACKs, continuation segments) have their own row, so the
+    (TCP handshakes, bare ACKs, retransmissions) have their own row, so the
     rows add up to the port totals.
 - **Response-time page** (`l`):
   - **How it's measured:** each query is paired with its response.
@@ -199,9 +199,11 @@ Full option list: `dnstraf --help`, or `man dnstraf` after `make install`.
   header on, whatever the link type, so Ethernet, VLANs, tunnels and loopback
   all work. A hand-assembled classic BPF program passes only UDP/TCP to or
   from the DNS port.
-- **Decoding:** each UDP datagram and each TCP segment that starts a DNS
-  message is decoded, walking to the OPT record for the DO bit and the
-  extended rcode.
+- **Decoding:** each UDP datagram is a DNS message; TCP streams are
+  reassembled per connection, so pipelined and multi-segment messages (zone
+  transfers, large DNSSEC answers) decode and retransmissions count once.
+  Each message is walked to the OPT record for the DO bit and the extended
+  rcode.
 - **Bandwidth:** every UDP/TCP packet to or from the port counts by its IP
   length, including bare TCP ACKs and handshakes.
 - **Response times:** a query and its response are paired on protocol,
@@ -220,8 +222,8 @@ sudo tests/dnstraf-live.sh        # on a Linux box with dig: 37 live checks
 ```
 
 - **Offline suite:** builds packets by hand (UDP/TCP over IPv4/IPv6, VLANs,
-  fragments, TCP continuations, compression, EDNS) and writes them as pcaps in
-  four link types. It checks:
+  fragments, TCP streams split, pipelined, out of order and retransmitted,
+  compression, EDNS) and writes them as pcaps in four link types. It checks:
   - every decoded field and counter, the bandwidth sums and the zone mapping;
   - response times to the microsecond, and the abuse findings on a crafted
     attack scenario;

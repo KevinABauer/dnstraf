@@ -379,9 +379,11 @@ def parse_dns(msg):
             "qname": qname, "rcode": rcode, "flags": tuple(fl)}
 
 
-def parse_ip(pkt, ts, port=53):
-    """An IP packet -> Event, ("syn", proto) for a new TCP connection,
-    ("bad", proto) for DNS-port traffic that doesn't decode, or None."""
+def decode_l4(pkt, port=53):
+    """Split an IP packet to or from PORT. Returns None if it isn't one,
+    ("bad", proto) for a TCP header that can't be right,
+    ("udp", proto, src, sport, dst, dport, message) or
+    ("tcp", proto, src, sport, dst, dport, seq, flags, payload)."""
     if len(pkt) < 20:
         return None
     ver = pkt[0] >> 4
@@ -415,33 +417,238 @@ def parse_ip(pkt, ts, port=53):
         sport, dport, ulen = struct.unpack("!HHH", l4[:6])
         if port not in (sport, dport):
             return None
-        kind = "UDP" + fam
-        msg = l4[8:ulen] if 8 <= ulen <= len(l4) else l4[8:]
-    elif proto == 6:
+        return ("udp", "UDP" + fam, src, sport, dst, dport, l4[8:ulen] if 8 <= ulen <= len(l4) else l4[8:])
+    if proto == 6:
         if len(l4) < 20:
             return None
-        sport, dport = struct.unpack("!HH", l4[:4])
+        sport, dport, seq = struct.unpack("!HHI", l4[:8])
         if port not in (sport, dport):
             return None
-        kind = "TCP" + fam
         if l4[12] >> 4 < 5:          # a data offset under 5 words would read the header as DNS
-            return ("bad", kind)
-        payload = l4[(l4[12] >> 4) * 4:]
-        if not payload:
-            syn_only = l4[13] & 0x12 == 0x02
-            return ("syn", kind) if syn_only and dport == port else None
-        mlen = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 0
-        if mlen < 12 or len(payload) < 14:
-            return ("bad", kind)
-        msg = payload[2:2 + mlen]
-    else:
-        return None
+            return ("bad", "TCP" + fam)
+        return ("tcp", "TCP" + fam, src, sport, dst, dport, seq, l4[13], l4[(l4[12] >> 4) * 4:])
+    return None
+
+
+def to_event(ts, kind, src, sport, dst, dport, msg):
+    """One DNS message -> Event, or ("bad", kind)."""
     try:
         d = parse_dns(msg)
     except (ValueError, struct.error):
         return ("bad", kind)
     return Event(ts, kind, src, sport, dst, dport, d["qr"], d["opcode"], d["qtype"],
                  d["qname"], d["rcode"], len(msg), d["flags"], d["id"])
+
+
+def parse_ip(pkt, ts, port=53):
+    """One IP packet on its own, without TCP stream state -> Event, ("syn",
+    proto) for a new TCP connection, ("bad", proto) for DNS-port traffic that
+    doesn't decode, or None. A TCP segment yields the first message it starts
+    with; Engine reassembles TCP streams instead (TcpStreams)."""
+    d = decode_l4(pkt, port)
+    if d is None or d[0] == "bad":
+        return d
+    if d[0] == "udp":
+        return to_event(ts, *d[1:])
+    _t, kind, src, sport, dst, dport, _seq, flags, payload = d
+    if not payload:
+        return ("syn", kind) if flags & 0x12 == 0x02 and dport == port else None
+    mlen = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 0
+    if mlen < 12 or len(payload) < 14:
+        return ("bad", kind)
+    return to_event(ts, kind, src, sport, dst, dport, payload[2:2 + mlen])
+
+
+# ------------------------------------------------------------------ TCP streams
+
+def seq_after(a, b):
+    """How far TCP sequence number A is past B (negative: before), mod 2**32."""
+    return ((a - b + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+
+
+def starts_message(data):
+    """Whether DATA plausibly starts a length-prefixed DNS message: how a
+    stream picked up mid-connection (no SYN seen) or after a loss gets in step."""
+    if len(data) < 2:
+        return False
+    mlen = (data[0] << 8) | data[1]
+    if mlen < 12:
+        return False
+    if len(data) >= 14 and (((data[4] >> 3) & 0xF) not in OPCODES or ((data[6] << 8) | data[7]) > 1):
+        return False
+    if len(data) >= 2 + mlen:
+        try:
+            parse_dns(data[2:2 + mlen])
+        except (ValueError, struct.error):
+            return False
+    return True
+
+
+class Flow:
+    """One direction of one TCP connection."""
+    __slots__ = ("next", "buf", "ooo", "ooo_bytes", "gap", "held", "last")
+
+    def __init__(self, ts, nxt=None):
+        self.next = nxt              # next expected sequence number; None: not in step yet
+        self.buf = bytearray()       # in-order bytes of the message being assembled
+        self.ooo = {}                # sequence number -> bytes that arrived ahead of a gap
+        self.ooo_bytes = 0
+        self.gap = None              # when the oldest out-of-order data arrived
+        self.held = [0, 0]           # IP bytes and packets of segments waiting for their message
+        self.last = ts
+
+    def size(self):
+        return len(self.buf) + self.ooo_bytes
+
+
+class TcpStreams:
+    """DNS over TCP, reassembled per connection and direction, so pipelined
+    messages, length prefixes and messages split across segments (large
+    DNSSEC answers, AXFR/IXFR) decode, and retransmissions count once.
+
+    A SYN puts a direction in step. A stream picked up mid-connection gets in
+    step at the first segment that plausibly starts a message. Data ahead of
+    a gap waits (bounded) for the gap to fill; a gap that doesn't fill within
+    GAP seconds, or more out-of-order data than fits, drops the partial
+    message as undecoded and the stream gets in step again. Memory is bounded:
+    at most MAX_FLOWS directions and MAX_BYTES buffered in all, oldest
+    dropped first; a direction idle for TIMEOUT seconds is forgotten."""
+
+    MAX_FLOWS = 20000
+    MAX_BYTES = 16 << 20
+    MAX_OOO = 64 << 10               # out-of-order bytes per direction
+    MAX_OOO_SEGMENTS = 64
+    TIMEOUT = 60.0
+    GAP = 5.0
+
+    def __init__(self, port=53):
+        self.port = port
+        self.flows = collections.OrderedDict()     # (proto, src, sport, dst, dport) -> Flow, idlest first
+        self.bytes = 0
+
+    def _drop(self, key, out):
+        f = self.flows.pop(key)
+        self.bytes -= f.size()
+        if f.buf or f.ooo:
+            out.append(("bad", key[0]))           # a message that never completed
+
+    def _expire(self, now, out):
+        while self.flows:
+            key, f = next(iter(self.flows.items()))
+            if now - f.last <= self.TIMEOUT:
+                break
+            self._drop(key, out)
+
+    def finish(self):
+        """End of capture: every partial message counts as undecoded."""
+        out = []
+        for key in list(self.flows):
+            self._drop(key, out)
+        return out
+
+    def add(self, ts, seg, size):
+        """One TCP segment (decode_l4's tuple) of IP length SIZE. Returns
+        (results, held): Events, ("syn", proto), ("bad", proto) and ("dup",
+        proto) for a retransmission; and the (IP bytes, packets) behind the
+        first message this segment completed, else None."""
+        _t, kind, src, sport, dst, dport, seq, flags, payload = seg
+        out, key = [], (kind, src, sport, dst, dport)
+        self._expire(ts, out)
+        if flags & 0x12 == 0x02 and dport == self.port:
+            out.append(("syn", kind))
+        if flags & 0x04:                          # RST: the connection is gone
+            if key in self.flows:
+                self._drop(key, out)
+            return out, None
+        if flags & 0x02:                          # SYN or SYN-ACK: in step from here
+            if key in self.flows:
+                self._drop(key, out)
+            seq = (seq + 1) & 0xFFFFFFFF
+            self._new(key, ts, seq, out)
+        f = self.flows.get(key)
+        if not payload:
+            if flags & 0x01 and f is not None:    # FIN
+                self._drop(key, out)
+            return out, None
+        if f is None:
+            f = self._new(key, ts, None, out)
+        f.last = ts
+        self.flows.move_to_end(key)
+        before = f.size()
+        held = self._data(f, kind, seg, seq, payload, size, ts, out)
+        self.bytes += f.size() - before
+        if flags & 0x01:
+            self._drop(key, out)
+        while self.bytes > self.MAX_BYTES and self.flows:
+            self._drop(next(iter(self.flows)), out)
+        return out, held
+
+    def _new(self, key, ts, nxt, out):
+        if len(self.flows) >= self.MAX_FLOWS:
+            self._drop(next(iter(self.flows)), out)
+        f = self.flows[key] = Flow(ts, nxt)
+        return f
+
+    def _resync(self, f, kind, out):
+        if f.buf or f.ooo:
+            out.append(("bad", kind))
+        f.next, f.buf, f.ooo, f.ooo_bytes, f.gap, f.held = None, bytearray(), {}, 0, None, [0, 0]
+
+    def _data(self, f, kind, seg, seq, payload, size, ts, out):
+        if f.ooo and f.gap is not None and ts - f.gap > self.GAP:
+            self._resync(f, kind, out)            # the missing segment isn't coming
+        if f.next is None:
+            if not starts_message(payload):
+                out.append(("bad", kind))          # mid-message: wait for a start
+                return None
+            f.next = seq
+        d = seq_after(seq, f.next)
+        if d < 0:                                 # some or all of it seen already
+            if d + len(payload) <= 0:
+                out.append(("dup", kind))
+                return None
+            payload, seq, d = payload[-d:], f.next, 0
+        if d > 0:                                 # ahead of a gap: keep it for later
+            if f.ooo_bytes + len(payload) > self.MAX_OOO or len(f.ooo) >= self.MAX_OOO_SEGMENTS:
+                self._resync(f, kind, out)        # too much is missing: start over from here
+                return self._data(f, kind, seg, seq, payload, size, ts, out)
+            f.held[0] += size
+            f.held[1] += 1
+            if len(payload) > len(f.ooo.get(seq, b"")):
+                f.ooo_bytes += len(payload) - len(f.ooo.get(seq, b""))
+                f.ooo[seq] = payload
+            f.gap = f.gap if f.gap is not None else ts
+            return None
+        f.held[0] += size
+        f.held[1] += 1
+        f.buf += payload
+        f.next = (f.next + len(payload)) & 0xFFFFFFFF
+        while f.ooo:                              # the gap filled: take what waited behind it
+            s = min(f.ooo, key=lambda s: seq_after(s, f.next))
+            ds = seq_after(s, f.next)
+            if ds > 0:
+                break
+            data = f.ooo.pop(s)
+            f.ooo_bytes -= len(data)
+            if ds + len(data) > 0:
+                f.buf += data[-ds:] if ds else data
+                f.next = (f.next + len(data) + ds) & 0xFFFFFFFF
+        if not f.ooo:
+            f.gap = None
+        held, src, sport, dst, dport = None, seg[2], seg[3], seg[4], seg[5]
+        while len(f.buf) >= 2:
+            mlen = (f.buf[0] << 8) | f.buf[1]
+            if mlen < 12:                         # not DNS framing: out of step
+                self._resync(f, kind, out)
+                break
+            if len(f.buf) < 2 + mlen:
+                break
+            msg = bytes(f.buf[2:2 + mlen])
+            del f.buf[:2 + mlen]
+            out.append(to_event(ts, kind, src, sport, dst, dport, msg))
+            if held is None:
+                held, f.held = tuple(f.held), [0, 0]
+        return held
 
 
 # ------------------------------------------------------------------ sources
@@ -959,6 +1166,7 @@ class Stats:
         self.clients = collections.Counter()
         self.names = collections.Counter()
         self.undecoded = collections.Counter()    # proto
+        self.tcp_dups = collections.Counter()     # proto: TCP segments seen before (retransmissions)
         self.total_q = self.total_r = self.do = self.tc = 0
         self.ring = collections.deque(maxlen=120)  # [second, queries]
         self.type_wire = collections.Counter()    # (type, "in"/"out") -> IP bytes
@@ -981,11 +1189,14 @@ class Stats:
             self.bw.append([sec, 0, 0])
         self.bw[-1][col] += size
 
-    def add_type_wire(self, ts, kind, direction, size):
-        """The IP length of a packet that carried a DNS message, under the
-        message's type (or opcode). A packet carries at most one counted message."""
+    def add_type_wire(self, ts, kind, direction, size, packets=1):
+        """The IP length of the packets that carried a DNS message, under the
+        message's type (or opcode). A packet counts under at most one message:
+        a UDP datagram under its own, the TCP segments of a message under it
+        when the segment that completes it arrives (a segment that completes
+        several counts under the first)."""
         self.type_wire[(kind, direction)] += size
-        self.type_pkts[(kind, direction)] += 1
+        self.type_pkts[(kind, direction)] += packets
         sec = int(ts)
         if not self.type_bw or self.type_bw[-1][0] != sec:
             if self.type_bw:
@@ -1007,7 +1218,8 @@ class Stats:
     def type_totals(self):
         """[(type, in bytes, out bytes, in packets, out packets)], most bytes first.
         A last row NO_DNS holds what no message accounts for: TCP handshakes and
-        bare ACKs, continuation segments, undecodable packets."""
+        bare ACKs, retransmissions, segments of messages that never completed,
+        undecodable packets."""
         types = {t for t, _d in self.type_wire}
         rows = sorted(((t, self.type_wire[(t, "in")], self.type_wire[(t, "out")],
                         self.type_pkts[(t, "in")], self.type_pkts[(t, "out")]) for t in types),
@@ -1142,7 +1354,7 @@ class Stats:
             self.ring.append([sec, 1])
 
     def other(self, kind, proto):
-        (self.tcp_conns if kind == "syn" else self.undecoded)[proto] += 1
+        {"syn": self.tcp_conns, "dup": self.tcp_dups}.get(kind, self.undecoded)[proto] += 1
 
     def rate(self, window, now):
         """Queries per second over the last WINDOW complete seconds before NOW."""
@@ -1188,6 +1400,7 @@ class Stats:
         return {"queries": q, "responses": r, "total_queries": self.total_q,
                 "total_responses": self.total_r, "opcodes": dict(self.opcodes),
                 "tcp_connections": dict(self.tcp_conns), "undecoded": dict(self.undecoded),
+                "tcp_retransmitted": dict(self.tcp_dups),
                 "dnssec_ok_queries": self.do, "truncated_responses": self.tc,
                 "bytes": dict(self.bytes), "seconds": round(self.duration(), 3),
                 "top_clients": self.clients.most_common(10), "top_names": self.names.most_common(10),
@@ -1227,6 +1440,8 @@ class Stats:
                  "DNSSEC OK %d%%" % (100 * self.do // max(sum(tot), 1)),
                  "truncated %d" % self.tc,
                  "undecoded %d" % sum(self.undecoded.values())]
+        if self.tcp_dups:
+            extra.append("TCP retransmitted %d" % sum(self.tcp_dups.values()))
         extra += ["%s %d" % kv for kv in self.opcodes.most_common()]
         lines.append("Other: " + ", ".join(extra))
         peak = self.peak((self.last_ts or 0) + 1)
@@ -1271,27 +1486,46 @@ def _stop(*_):
 class Engine:
     def __init__(self, stats, port, log=None, keep=None):
         self.stats, self.port, self.log, self.keep = stats, port, log, keep
+        self.tcp = TcpStreams(port)
 
     def feed(self, ts, pkt):
+        """Count one packet. Returns the Events it completed: none, one, or
+        several for a TCP segment that ends more than one message."""
         w = wire_info(pkt, self.port)
         if w is not None:
             self.stats.add_wire(ts, *w)
-        r = parse_ip(pkt, ts, self.port)
-        if r is None:
-            return None
-        if not isinstance(r, Event):
-            self.stats.other(*r)
-            return None
-        if w is not None:
-            self.stats.add_type_wire(ts, label(r), w[1], w[2])
-        lat = self.stats.add(r)
-        if lat is not None:
-            r = r._replace(latency=lat)
-        if self.keep is not None:
-            self.keep.append(r)
-        if self.log:
-            self.log.write(tsv(r) + "\n")
-        return r
+        d = decode_l4(pkt, self.port)
+        if d is None:
+            return []
+        if d[0] == "tcp":
+            results, held = self.tcp.add(ts, d, w[2] if w is not None else 0)
+        else:
+            results = [d if d[0] == "bad" else to_event(ts, *d[1:])]
+            held = (w[2], 1) if w is not None else None
+        return self._count(ts, results, w, held)
+
+    def finish(self):
+        """End of the capture: TCP messages still incomplete count as undecoded."""
+        return self._count(None, self.tcp.finish(), None, None)
+
+    def _count(self, ts, results, w, held):
+        events = []
+        for r in results:
+            if not isinstance(r, Event):
+                self.stats.other(*r)
+                continue
+            if held is not None and w is not None:     # the packet's bytes go to its first message
+                self.stats.add_type_wire(ts, label(r), w[1], held[0], held[1])
+                held = None
+            lat = self.stats.add(r)
+            if lat is not None:
+                r = r._replace(latency=lat)
+            if self.keep is not None:
+                self.keep.append(r)
+            if self.log:
+                self.log.write(tsv(r) + "\n")
+            events.append(r)
+        return events
 
 
 def tsv(ev):
@@ -1337,9 +1571,11 @@ def run_dump(args, source, engine):
                       flush=not args.pcap)
         del ab.new[:]
 
-    def emit(ev):
+    def emit(events):
         nonlocal count
-        if ev is not None:
+        for ev in events:
+            if args.count and count >= args.count:
+                break
             print(out(ev), flush=not args.pcap)
             count += 1
         if engine.stats.abuse.new:
@@ -1365,6 +1601,7 @@ def run_dump(args, source, engine):
                     break
     except (KeyboardInterrupt, Stop):
         pass
+    engine.finish()
     if engine.stats.last_ts is not None:          # the last partial second counts too
         engine.stats.abuse.evaluate(engine.stats.last_ts)
         alerts()
@@ -2048,6 +2285,7 @@ def run_ui(scr, args, source, engine, where):
     if isinstance(source, PcapSource):
         for ts, pkt in source.packets():
             engine.feed(ts, pkt)
+        engine.finish()
         source = None
         if engine.stats.last_ts is not None:
             engine.stats.abuse.evaluate(engine.stats.last_ts)
@@ -2167,6 +2405,7 @@ def main(argv=None):
         curses.wrapper(run_ui, args, source, engine, where)
     except (KeyboardInterrupt, Stop):
         pass
+    engine.finish()
     if engine.stats.last_ts is not None:
         engine.stats.abuse.evaluate(engine.stats.last_ts if args.pcap else time.time())
     if not args.snapshot:

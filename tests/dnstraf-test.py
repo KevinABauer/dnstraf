@@ -81,9 +81,18 @@ def udp(sport, dport, payload):
     return struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
 
 
-def tcp(sport, dport, payload=b"", flags=0x18, framed=True):
+def tcp(sport, dport, payload=b"", flags=0x18, framed=True, seq=1):
     data = (struct.pack("!H", len(payload)) + payload) if (payload and framed) else payload
-    return struct.pack("!HHIIBBHHH", sport, dport, 1, 1, 5 << 4, flags, 65535, 0, 0) + data
+    return struct.pack("!HHIIBBHHH", sport, dport, seq, 1, 5 << 4, flags, 65535, 0, 0) + data
+
+
+SEQ = {}            # (src, sport, dst, dport) -> next sequence number, so T() builds real streams
+
+
+def next_seq(key, flags, nbytes):
+    seq = SEQ.get(key, 1000) if not flags & 0x02 else 1000
+    SEQ[key] = (seq + nbytes + (1 if flags & 0x03 else 0)) & 0xFFFFFFFF   # SYN and FIN take one
+    return seq
 
 
 def is6(a):
@@ -95,8 +104,10 @@ def U(src, sport, dst, dport, payload):
     return ip6(src, dst, 17, l4) if is6(src) else ip4(src, dst, 17, l4)
 
 
-def T(src, sport, dst, dport, payload=b"", flags=0x18, framed=True):
-    l4 = tcp(sport, dport, payload, flags, framed)
+def T(src, sport, dst, dport, payload=b"", flags=0x18, framed=True, seq=None):
+    n = len(payload) + (2 if payload and framed else 0)
+    seq = next_seq((src, sport, dst, dport), flags, n) if seq is None else seq
+    l4 = tcp(sport, dport, payload, flags, framed, seq)
     return ip6(src, dst, 6, l4) if is6(src) else ip4(src, dst, 6, l4)
 
 
@@ -682,6 +693,108 @@ with open(bp, "wb") as f:
 s = run_tool(bp)[2]["bandwidth"]
 check("both ports 53: the summary splits the exchange in and out", (1, 1),
       (s["to_port"]["packets"], s["from_port"]["packets"]))
+
+# ------------------------------------------------------------ TCP stream reassembly
+
+def framed(msg):
+    return struct.pack("!H", len(msg)) + msg
+
+
+def S(src, sport, dst, dport, seq, data=b"", flags=0x18):
+    """A TCP segment with an explicit sequence number; DATA is sent as is."""
+    return T(src, sport, dst, dport, data, flags, framed=False, seq=seq)
+
+
+def tcp_run(frames, *extra):
+    path = os.path.join(tmp, "tcp-%d.pcap" % len(os.listdir(tmp)))
+    with open(path, "wb") as f:
+        f.write(pcap_ts(frames))
+    return run_tool(path, "--zones", "none", *extra)
+
+
+q1, q2 = framed(query("one.example", 1, qid=31)), framed(query("two.example", 28, qid=32))
+big = response("zone.example", 252, qid=33, answers=[b"\x00" * 1200] * 5)        # 6 KiB AXFR answer
+bigf = framed(big)
+C, Sv = 7000, 90000
+frames = [(T0, S(C4, 43000, S4, 53, C, flags=0x02)),                         # SYN
+          (T0 + 0.0001, S(S4, 53, C4, 43000, Sv, flags=0x12)),               # SYN-ACK
+          (T0 + 0.001, S(C4, 43000, S4, 53, C + 1, q1 + q2)),                # two pipelined queries
+          (T0 + 0.002, S(C4, 43000, S4, 53, C + 1, q1 + q2)),                # retransmitted
+          (T0 + 0.003, S(C4, 43000, S4, 53, C + 1 + len(q1 + q2), b"\x00")),  # a length prefix split ...
+          (T0 + 0.004, S(C4, 43000, S4, 53, C + 2 + len(q1 + q2), framed(query("zone.example", 252, qid=33))[1:])),
+          (T0 + 0.005, S(S4, 53, C4, 43000, Sv + 1, framed(response("one.example", 1, qid=31)))),
+          (T0 + 0.006, S(S4, 53, C4, 43000, Sv + 1 + len(framed(response("one.example", 1, qid=31))),
+                         framed(response("two.example", 28, qid=32))))]
+off = Sv + 1 + len(framed(response("one.example", 1, qid=31))) + len(framed(response("two.example", 28, qid=32)))
+parts = [bigf[:1400], bigf[1400:2800], bigf[2800:4200], bigf[4200:]]
+seqs = [off, off + 1400, off + 2800, off + 4200]
+frames += [(T0 + 0.010, S(S4, 53, C4, 43000, seqs[0], parts[0])),          # the AXFR answer, out of order
+           (T0 + 0.011, S(S4, 53, C4, 43000, seqs[2], parts[2])),
+           (T0 + 0.012, S(S4, 53, C4, 43000, seqs[1], parts[1])),
+           (T0 + 0.013, S(S4, 53, C4, 43000, seqs[3], parts[3])),
+           (T0 + 0.014, S(C4, 43000, S4, 53, C + 2 + len(q1 + q2) + len(framed(query("zone.example", 252))) - 1,
+                          flags=0x11)),                                       # client FIN
+           (T0 + 0.015, S(S4, 53, C4, 43000, seqs[3] + len(parts[3]), flags=0x11))]
+rc, ev, s, err = tcp_run(frames)
+check("TCP: pipelined, split-prefix and out-of-order messages all decode, once each",
+      [("Q", "A"), ("Q", "AAAA"), ("Q", "AXFR"), ("R", "A"), ("R", "AAAA"), ("R", "AXFR")],
+      [(e["qr"], e["qtype"]) for e in ev])
+check("TCP: the 6 KiB answer has its full size and a response time", (len(big), 9.0),
+      (ev[5]["size"], round(ev[5]["latency_ms"], 3)))
+check("TCP: nothing undecoded, one retransmission, one connection", ({}, {"TCP4": 1}, {"TCP4": 1}),
+      (s["undecoded"], s["tcp_retransmitted"], s["tcp_connections"]))
+bt = s["bandwidth"]["by_type"]
+wire = expected_wire([p for _t, p in frames])
+check("TCP: every segment of the AXFR answer counts under AXFR, the split query under AXFR too",
+      (4, 1, 2), (bt["AXFR"]["out_packets"], bt["A"]["in_packets"], bt["AXFR"]["in_packets"]))
+check("TCP: bandwidth by type still adds up to the port totals", True,
+      sum(r["in_bytes"] + r["out_bytes"] for r in bt.values()) == wire["to_port"]["bytes"] + wire["from_port"]["bytes"])
+
+# picked up mid-connection: a continuation can't start a stream, the next message can
+mid = [(T0, S(S4, 53, C4, 43001, 5000, bigf[1400:2800])),
+       (T0 + 0.01, S(S4, 53, C4, 43001, 6400, framed(response("late.example", 1, qid=40))))]
+rc, ev, s, _e = tcp_run(mid)
+check("TCP mid-connection: the continuation is undecoded, the next message decodes",
+      (["late.example"], {"TCP4": 1}), ([e["qname"] for e in ev], s["undecoded"]))
+
+# a gap that never fills: the partial message is undecoded; after GAP seconds the stream starts over
+gap = [(T0, S(C4, 43002, S4, 53, 100, flags=0x02)),
+       (T0 + 0.1, S(C4, 43002, S4, 53, 101, bigf[:1000])),
+       (T0 + 0.2, S(C4, 43002, S4, 53, 101 + 2000, bigf[2000:3000])),        # 1000 bytes lost before this
+       (T0 + 10, S(C4, 43002, S4, 53, 101 + 9000, q1))]
+rc, ev, s, _e = tcp_run(gap)
+check("TCP gap: the lost message is undecoded, the stream gets back in step", (["one.example"], {"TCP4": 1}),
+      ([e["qname"] for e in ev], s["undecoded"]))
+rc, ev, s, _e = tcp_run(gap[:3])
+check("TCP: a message still incomplete at the end of the capture counts as undecoded", ([], {"TCP4": 1}),
+      (ev, s["undecoded"]))
+
+# sequence numbers wrap; RST forgets the stream
+wrap = [(T0, S(C4, 43003, S4, 53, 0xFFFFFFF0, flags=0x02)),
+        (T0 + 0.1, S(C4, 43003, S4, 53, 0xFFFFFFF1, q1[:10])),
+        (T0 + 0.2, S(C4, 43003, S4, 53, (0xFFFFFFF1 + 10) & 0xFFFFFFFF, q1[10:]))]
+rc, ev, s, _e = tcp_run(wrap)
+check("TCP: a message across the sequence number wrap decodes", (["one.example"], {}),
+      ([e["qname"] for e in ev], s["undecoded"]))
+rst = [(T0, S(C4, 43004, S4, 53, 100, flags=0x02)), (T0 + 0.1, S(C4, 43004, S4, 53, 101, q1[:10])),
+       (T0 + 0.2, S(C4, 43004, S4, 53, 111, flags=0x04))]
+rc, ev, s, _e = tcp_run(rst)
+check("TCP: RST drops the stream; its partial message is undecoded", ([], {"TCP4": 1}), (ev, s["undecoded"]))
+
+# memory stays bounded however many streams are open or half-sent
+ts_ = dt.TcpStreams(53)
+ts_.MAX_FLOWS, ts_.MAX_BYTES = 100, 50000
+for i in range(1000):
+    pkt = S(C4, 20000 + i, S4, 53, 1, bigf[:1000])
+    ts_.add(T0 + i * 0.001, dt.decode_l4(pkt), len(pkt))
+check("TCP: at most MAX_FLOWS streams and MAX_BYTES buffered", (True, True),
+      (len(ts_.flows) <= 100, ts_.bytes <= 50000 and ts_.bytes == sum(f.size() for f in ts_.flows.values())))
+ts_.add(T0 + 100, dt.decode_l4(q1 and S(C4, 1, S4, 53, 1, q1)), 60)
+check("TCP: streams idle past TIMEOUT are forgotten", 1, len(ts_.flows))
+fl = dt.TcpStreams(53)
+for i in range(200):                       # out-of-order data past the per-stream cap
+    fl.add(T0, dt.decode_l4(S(C4, 1, S4, 53, 1000 + 2000 * (i + 1), b"\x99" * 1000)), 1040)
+check("TCP: out-of-order data per stream is capped", True, all(f.ooo_bytes <= fl.MAX_OOO for f in fl.flows.values()))
 
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
