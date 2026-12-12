@@ -56,7 +56,7 @@ lint output is expected:
 
 ## Arch: AUR (self-service, same day)
 
-1. Create an account on https://aur.archlinux.org and add your SSH key.
+1. Create an account on https://aur.archlinux.org and add an SSH key.
 2. Publish with `packaging/arch/aur-publish.sh`. It checks the checksum
    against the published release, then clones the AUR repository, commits
    `PKGBUILD` and `.SRCINFO` and pushes.
@@ -73,13 +73,13 @@ adopt it, usually after it gains votes in the AUR.
 ## Fedora / RHEL / Alma: COPR (self-service, same day)
 
 1. Log in at https://copr.fedorainfracloud.org with a Fedora account (FAS).
-2. Create a project named `dnstraf` with the Fedora and EPEL 9/10 chroots.
-3. Build from the spec: a "SCM" build pointing at this repo with spec
-   `packaging/rpm/dnstraf.spec`, or upload a source RPM made with
-   `rpmbuild -bs`.
+2. Create a project named `dnstraf` with the chroots to build for.
+3. Build from the spec: `copr-cli build dnstraf packaging/rpm/dnstraf.spec`
+   (Copr fetches the release tarball), or a "SCM" build pointing at this
+   repo with the same spec.
 4. Users install it with:
    ```
-   dnf copr enable <your-fas-name>/dnstraf
+   dnf copr enable kevinabauer/dnstraf
    dnf install dnstraf
    ```
 
@@ -89,7 +89,7 @@ adopt it, usually after it gains votes in the AUR.
 2. Upload the spec and source RPM somewhere public (the COPR build will do).
 3. File a **Package Review** request in Red Hat Bugzilla (product Fedora,
    component Package Review) titled `Review Request: dnstraf - Live DNS traffic
-   monitor`. Your first package needs a sponsor; say so in the request.
+   monitor`. A first package needs a sponsor; say so in the request.
    `fedora-review -b <bug>` runs the automated checks reviewers use.
 4. After approval:
    1. Request the repository: `fedpkg request-repo dnstraf <bug>`.
@@ -102,7 +102,7 @@ adopt it, usually after it gains votes in the AUR.
 1. File an **ITP** bug: `reportbug wnpp`, choose "ITP". Then add
    `(Closes: #NNNNNN)` to the first `debian/changelog` entry.
 2. Build the source package: put `debian/` into the unpacked tarball, rename
-   the tarball to `dnstraf_0.4.0.orig.tar.gz`, then `dpkg-buildpackage -S`.
+   the tarball to `dnstraf_X.Y.Z.orig.tar.gz`, then `dpkg-buildpackage -S`.
 3. Upload it to https://mentors.debian.net.
 4. File an **RFS** (request for sponsorship) bug against `sponsorship-requests`.
 5. Once a Debian Developer uploads it, it goes through the NEW queue to
@@ -110,10 +110,10 @@ adopt it, usually after it gains votes in the AUR.
    automatically.
 
 **Ubuntu PPA (self-service, same day):**
-1. Create a Launchpad account with a GPG key.
-2. In `debian/changelog` use the version `0.4.0-1~ppa1` and the series
+1. Needs a Launchpad account with the signing key's public key on it.
+2. In `debian/changelog` use the version `X.Y.Z-1~ppa1` and the series
    (e.g. `noble`).
-3. Build with `debuild -S -sa` and upload with `dput ppa:<you>/dnstraf ...`.
+3. Build with `debuild -S -sa` and upload with `dput ppa:<launchpad-id>/dnstraf ...`.
 
 ## One build for every distribution: openSUSE Build Service
 

@@ -9,17 +9,17 @@ package, no WNPP bug) and Fedora (no dist-git repository, no review request).
 | Where | Who can do it | How long | Status |
 |---|---|---|---|
 | AUR (Arch) | anyone with an AUR account | same day | ready: run `aur-publish.sh` |
-| COPR (Fedora, EPEL, Alma) | anyone with a Fedora account | same day | ready |
+| COPR (Fedora, EPEL, openSUSE and others) | anyone with a Fedora account | same day | published: `kevinabauer/dnstraf` |
 | Ubuntu PPA | anyone with a Launchpad account and a GPG key | same day | ready |
 | Fedora and EPEL | a sponsored Fedora packager | weeks | review request below |
-| Debian, then Ubuntu | a Debian Developer uploads it for you | weeks to months | ITP and RFS below |
+| Debian, then Ubuntu | a Debian Developer sponsors the upload | weeks to months | ITP and RFS below |
 
-Accounts and keys are yours: none of this can be done for you. The emails
-below are drafts to send from kevin@bauer.jp.
+Each step needs the maintainer's own account or signing key. The emails below
+go out from the maintainer's address, kevin@bauer.jp.
 
 ## 1. AUR
 
-1. Create an account at https://aur.archlinux.org/register and add your SSH
+1. Create an account at https://aur.archlinux.org/register and add an SSH
    public key under *My Account*.
 2. From the repository root:
    ```
@@ -30,18 +30,18 @@ below are drafts to send from kevin@bauer.jp.
    prints the package URL. Users then install with `yay -S dnstraf` or
    `paru -S dnstraf`.
 
-## 2. COPR (Fedora, EPEL 9/10)
+## 2. COPR (Fedora, EPEL, openSUSE and others)
 
 1. Log in at https://copr.fedorainfracloud.org with a Fedora account
    (https://accounts.fedoraproject.org), and save the API token from
    *API* into `~/.config/copr`.
-2. Create the project and build the source RPM from the release:
+2. Create the project and build from the spec (Copr fetches the release tarball):
    ```
    copr-cli create dnstraf --chroot fedora-rawhide-x86_64 --chroot fedora-45-x86_64 --chroot fedora-44-x86_64 \
        --chroot epel-9-x86_64 --chroot epel-10-x86_64 \
        --description "Live DNS traffic monitor in the style of iptraf-ng" \
-       --instructions "dnf copr enable YOUR-FAS-NAME/dnstraf && dnf install dnstraf"
-   copr-cli build dnstraf https://github.com/KevinABauer/dnstraf/releases/download/v0.5.2/dnstraf-0.5.2-1.fc45.src.rpm
+       --instructions "dnf copr enable kevinabauer/dnstraf && dnf install dnstraf"
+   copr-cli build dnstraf packaging/rpm/dnstraf.spec
    ```
    It's noarch, so one architecture per release is enough. Adjust the Fedora
    chroots to the releases current on the day (`copr-cli list-chroots`).
@@ -59,7 +59,7 @@ below are drafts to send from kevin@bauer.jp.
    **Description:**
    ```
    Spec URL: https://raw.githubusercontent.com/KevinABauer/dnstraf/v0.5.2/packaging/rpm/dnstraf.spec
-   SRPM URL: https://github.com/KevinABauer/dnstraf/releases/download/v0.5.2/dnstraf-0.5.2-1.fc45.src.rpm
+   SRPM URL: https://download.copr.fedorainfracloud.org/results/kevinabauer/dnstraf/srpm-builds/11480473/dnstraf-0.5.2-1.src.rpm
    Description:
    dnstraf shows DNS traffic on a full-screen terminal display in the style of
    iptraf-ng: a live list of queries and responses, query types by protocol
@@ -68,12 +68,12 @@ below are drafts to send from kevin@bauer.jp.
    of abuse such as amplification, query floods and random-subdomain attacks.
    It is a single Python 3 script with no dependencies beyond the standard
    library.
-   Fedora Account System Username: YOUR-FAS-NAME
+   Fedora Account System Username: kevinabauer
 
    This is my first package and I need a sponsor. I am the upstream author.
    The package builds and passes rpmlint on Fedora and AlmaLinux 10; %check
-   runs the upstream offline test suite (117 checks).
-   COPR builds: https://copr.fedorainfracloud.org/coprs/YOUR-FAS-NAME/dnstraf/
+   runs the upstream offline test suite (187 checks).
+   COPR builds: https://copr.fedorainfracloud.org/coprs/kevinabauer/dnstraf/
    ```
 3. Doing a couple of informal reviews of other people's requests helps find a
    sponsor (https://fedoraproject.org/PackageReviewStatus/).
@@ -131,7 +131,7 @@ commit (this also clears lintian's `initial-upload-closes-no-bugs`).
 
 ### 4.2 Build and upload the source package to mentors
 
-On a Debian or Ubuntu machine with your GPG key:
+On a Debian or Ubuntu machine that holds the signing key:
 
 ```
 sudo apt install devscripts debhelper dh-python dput-ng lintian
@@ -140,7 +140,7 @@ curl -L -o dnstraf_0.5.2.orig.tar.gz https://github.com/KevinABauer/dnstraf/arch
 tar xzf dnstraf_0.5.2.orig.tar.gz
 cp -r dnstraf-git/debian dnstraf-0.5.2/
 cd dnstraf-0.5.2
-debuild -S -sa -k<your-key-id>
+debuild -S -sa -k<key-id>
 cd .. && lintian -I --pedantic dnstraf_0.5.2-1_source.changes
 dput mentors dnstraf_0.5.2-1_source.changes
 ```
@@ -149,8 +149,10 @@ The orig is GitHub's tag tarball, the same file `debian/watch` fetches.
 From 0.5.2 on, release tarballs leave `debian/` out (`export-ignore` in
 `.gitattributes`), as the sponsor asked: take `debian/` from master or from
 the mentors upload.
-Register at https://mentors.debian.net first and upload your GPG key there.
-The page it gives you lists the package and its lintian results.
+The upload needs a mentors.debian.net account with the signing key's public
+key on it. Mentors rejects an upload signed by a subkey it has not seen: sign
+with the primary key (`-k<fingerprint>!`) or upload the updated public key
+first. The package page then lists the package and its lintian results.
 
 ### 4.3 RFS: ask for a sponsor
 
@@ -204,20 +206,20 @@ automatically.
 
 ## 5. Ubuntu PPA (now, for current Ubuntu releases)
 
-1. Create a Launchpad account, upload your GPG key, and create a PPA named
-   `dnstraf`.
+1. A Launchpad account with the signing key's public key on it, and a PPA
+   named `dnstraf`.
 2. For each Ubuntu series (e.g. `noble`, `questing`), in the unpacked source
    from step 4.2:
    ```
    dch -v 0.5.2-1~ppa1~noble1 -D noble "PPA build for noble."
-   debuild -S -sa -k<your-key-id>
-   dput ppa:YOUR-LAUNCHPAD-NAME/dnstraf ../dnstraf_0.5.2-1~ppa1~noble1_source.changes
+   debuild -S -sa -k<key-id>
+   dput ppa:<launchpad-id>/dnstraf ../dnstraf_0.5.2-1~ppa1~noble1_source.changes
    ```
-   Users then: `sudo add-apt-repository ppa:YOUR-LAUNCHPAD-NAME/dnstraf && sudo apt install dnstraf`.
+   Users then: `sudo add-apt-repository ppa:<launchpad-id>/dnstraf && sudo apt install dnstraf`.
 
 ## For the next release
 
 Bump `packaging/` as described in [CONTRIBUTING.md](../CONTRIBUTING.md), run
 `packaging/test-build.sh`, then `aur-publish.sh` again and a new COPR build.
-Debian and Fedora get the new version from their maintainers (you, once
-sponsored) through their own tools: `uscan` for Debian, `fedpkg` for Fedora.
+Debian and Fedora get the new version from the package maintainer through
+their own tools: `uscan` for Debian, `fedpkg` for Fedora.
