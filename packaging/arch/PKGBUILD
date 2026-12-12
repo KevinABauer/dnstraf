@@ -1,6 +1,6 @@
 # Maintainer: Kevin Bauer <kevin at bauer dot jp>
 pkgname=dnstraf
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc='Live DNS traffic monitor in the style of iptraf-ng'
 arch=('any')
@@ -8,7 +8,7 @@ url='https://dnstraf.org'
 license=('MIT')
 depends=('python')
 source=("https://github.com/KevinABauer/dnstraf/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('92d943b05a59dda3984b0dc39f96ab788e0b7b657031a629386f5094cbed5f66')
+sha256sums=('beab6129c0dc7ff2ace1a4cb4bd1671431f8293b6d0ab6664d4eef450e908c7b')
 
 check() {
   cd "$pkgname-$pkgver"

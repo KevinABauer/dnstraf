@@ -1,12 +1,12 @@
 pkgbase = dnstraf
 	pkgdesc = Live DNS traffic monitor in the style of iptraf-ng
-	pkgver = 0.5.0
+	pkgver = 0.5.1
 	pkgrel = 1
 	url = https://dnstraf.org
 	arch = any
 	license = MIT
 	depends = python
-	source = https://github.com/KevinABauer/dnstraf/releases/download/v0.5.0/dnstraf-0.5.0.tar.gz
-	sha256sums = 92d943b05a59dda3984b0dc39f96ab788e0b7b657031a629386f5094cbed5f66
+	source = https://github.com/KevinABauer/dnstraf/releases/download/v0.5.1/dnstraf-0.5.1.tar.gz
+	sha256sums = beab6129c0dc7ff2ace1a4cb4bd1671431f8293b6d0ab6664d4eef450e908c7b
 
 pkgname = dnstraf
