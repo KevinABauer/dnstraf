@@ -4,6 +4,7 @@ Maintainer: Kevin Bauer <kevin@bauer.jp>
 Build-Depends:
  debhelper-compat (= 14),
  dh-sequence-python3,
+ dh-sequence-single-binary,
  python3,
 Standards-Version: 4.7.4
 Homepage: https://dnstraf.org

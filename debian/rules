@@ -1,10 +1,9 @@
 #!/usr/bin/make -f
 
+export PREFIX = /usr
+
 %:
 	dh $@
-
-override_dh_auto_install:
-	install -D -m 0755 dnstraf debian/dnstraf/usr/sbin/dnstraf
 
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
