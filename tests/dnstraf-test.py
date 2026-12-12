@@ -661,5 +661,10 @@ for desc, extra, msg in (("--pcap of a missing file", ["--pcap", os.path.join(tm
     check("%s: exit 1 with a message, no traceback" % desc, (1, True, False),
           (p.returncode, p.stderr.startswith("dnstraf: ") and msg in p.stderr, "Traceback" in p.stderr))
 
+# L6: a reader that stops early (| head -1) ends dnstraf quietly
+p = subprocess.run("%s %s --pcap %s --dump | head -1" % (sys.executable, TOOL, ap), shell=True,
+                   capture_output=True, text=True)
+check("--dump | head -1: one line, nothing on standard error", (1, ""), (len(p.stdout.splitlines()), p.stderr))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

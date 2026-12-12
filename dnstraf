@@ -2147,7 +2147,11 @@ def main(argv=None):
     engine = Engine(Stats(ZoneMap(zones), limits), args.port, log)
     signal.signal(signal.SIGTERM, _stop)
     if args.dump or args.json:
-        run_dump(args, source, engine)
+        try:
+            run_dump(args, source, engine)
+        except BrokenPipeError:       # the reader went away (| head): stop quietly
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())   # nothing left to flush at exit
+            return 1
         return 0
     import curses
     try:
